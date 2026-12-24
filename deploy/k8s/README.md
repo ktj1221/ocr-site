@@ -1,5 +1,9 @@
 # 폐쇄망 Kubernetes 배포 (NFS PV)
 
+**대부분은 묶음의 `config.env`를 채우고 `./install-k8s.sh`를 실행하면 됩니다.** 스크립트가 파일 손상·클러스터 연결·설정 누락을 먼저 점검하고, 실패하면 원인을 보여줍니다. NFS 폴더 준비(아래 2번)만 먼저 해 두세요.
+
+아래는 스크립트 없이 직접 배포할 때의 절차입니다.
+
 ## 1. 값 바꾸기
 
 `[변경]`, `[확인]` 표시가 있는 곳을 환경에 맞게 고칩니다.
@@ -25,9 +29,9 @@ chmod 750 /export/agentic-ocr-guide
 ## 3. 이미지 올리기
 
 ```bash
-podman load -i agentic-ocr-guide-image-1.2.0.tar
-podman tag localhost/agentic-ocr-guide:1.2.0 registry.example.internal/agentic-ocr-guide:1.2.0
-podman push registry.example.internal/agentic-ocr-guide:1.2.0
+podman load -i agentic-ocr-guide-image-1.5.1.tar
+podman tag localhost/agentic-ocr-guide:1.5.1 registry.example.internal/agentic-ocr-guide:1.5.1
+podman push registry.example.internal/agentic-ocr-guide:1.5.1
 ```
 
 ## 4. 배포

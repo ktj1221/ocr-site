@@ -5,9 +5,30 @@ Agentic OCR 가이드 센터 - 폐쇄망 설치 안내
   - agentic-ocr-guide-image-<버전>.tar : 컨테이너 이미지 (Node.js 런타임 + 사이트)
   - run.sh                              : 설치/업데이트 스크립트
   - INSTALL.txt                         : 이 문서
-  - k8s/                                : Kubernetes 배포 파일 (k8s/README.md 참고)
+  - install-k8s.sh, config.env          : Kubernetes 자동 설치 스크립트와 설정
+  - k8s/                                : Kubernetes 배포 파일 (자세한 안내: k8s/README.md)
+  - SHA256SUMS                          : 파일 손상 확인용
 
-아래는 podman 으로 서버 한 대에 설치하는 방법입니다.
+  Node.js, 화면용 라이브러리는 이미지 안에 있어 따로 설치할 것이 없습니다.
+  서버는 x86_64(amd64) 기준입니다.
+
+
+[A] Kubernetes 에 설치
+----------------------
+   준비: kubectl 이 되는 서버, podman/docker/nerdctl 중 하나, 내부 레지스트리, NFS 폴더(소유자 1000:1000)
+
+   1) config.env 를 열어 REGISTRY, HOST_NAME, NFS_SERVER, NFS_PATH 를 입력
+   2) HTTPS 인증서가 있으면 tls.crt, tls.key 이름으로 이 폴더에 복사
+   3) chmod +x install-k8s.sh
+      ./install-k8s.sh check      (점검만)
+      ./install-k8s.sh            (설치. 관리자 비밀번호를 물어봅니다)
+
+   업데이트: 새 묶음에 쓰던 config.env 를 복사하고 ./install-k8s.sh 실행 (데이터 유지)
+   비밀번호를 잊었을 때: ./install-k8s.sh password
+
+
+[B] 서버 한 대에 podman 으로 설치
+---------------------------------
 
 1. 설치
    tar -xf agentic-ocr-guide-deploy-<버전>.tar

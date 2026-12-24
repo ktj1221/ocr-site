@@ -22,8 +22,14 @@ if (Test-Path "$out.tar") { Remove-Item -Force "$out.tar" }
 New-Item -ItemType Directory -Force $out | Out-Null
 podman save -o (Join-Path $out "agentic-ocr-guide-image-$version.tar") $image
 if ($LASTEXITCODE -ne 0) { throw "podman save failed" }
-Copy-Item deploy\run.sh, deploy\INSTALL.txt $out
+Copy-Item deploy\run.sh, deploy\install-k8s.sh, deploy\config.env, deploy\INSTALL.txt $out
 Copy-Item -Recurse deploy\k8s $out
+# Checksums (config.env is edited by the user, so it is excluded). LF line endings for sha256sum.
+$base = (Resolve-Path $out).Path
+$sums = Get-ChildItem -Recurse -File $base | Where-Object { $_.Name -ne "config.env" } | ForEach-Object {
+  (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower() + "  " + $_.FullName.Substring($base.Length + 1).Replace("\", "/") + "`n"
+}
+[IO.File]::WriteAllText((Join-Path $base "SHA256SUMS"), ($sums -join ""))
 
 Write-Host "[3/3] Create bundle"
 tar -C dist -cf "$out.tar" $name

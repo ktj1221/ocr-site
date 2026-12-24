@@ -15,6 +15,7 @@
   try {
     db = Object.assign(db, JSON.parse(localStorage.getItem(DB_KEY) || '{}'));
   } catch {}
+  if (!db.sheets) db.sheets = [{ id: 'default', title: '서비스 설정', public: false, columns: ['서비스명', 'FOS 이미지 경로', '결과파일 경로', '서비스코드'], rows: [], rev: 1, updatedAt: new Date().toISOString() }];
   for (const g of db.guides) for (const v of g.versions) v.attachments = v.attachments || [];
   const versionFileIds = (v) => (v.fileId ? [v.fileId, ...v.attachments] : [...v.attachments]);
   const attachmentIds = (list, max) => {
@@ -147,6 +148,7 @@
         admin,
         guides: db.guides.filter((g) => admin || (currentVersion(g) && !g.hidden)).map((g) => viewGuide(g, admin)),
         links: db.links,
+        sheets: db.sheets.filter((s) => admin || s.public),
         notices: db.notices.filter((n) => admin || noticeStatus(n) === 'active').map(viewNotice).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
         maxUploadMb: MAX_UPLOAD_MB,
       };
@@ -258,6 +260,31 @@
         if (m[1] === 'PUT') return Object.assign(link, linkFields(body));
         db.links = db.links.filter((x) => x !== link);
         return { ok: true };
+      }
+      // --- 설정값 표
+      const sheetFields = (own) => {
+        const title = text(body.title, '탭 이름', 50, true);
+        if (db.sheets.some((s) => s !== own && s.title.toLowerCase() === title.toLowerCase())) fail(`같은 이름의 탭이 있습니다: ${title}`);
+        return { title, public: body.public === true };
+      };
+      const sheetTable = (columns, rows) => {
+        if (!columns.length) fail('열은 1개 이상 있어야 합니다.');
+        const names = columns.map((c, i) => text(c, `${i + 1}번째 열 이름`, 50, true));
+        const dup = names.find((c, i) => names.findIndex((x) => x.toLowerCase() === c.toLowerCase()) !== i);
+        if (dup) fail(`열 이름이 겹칩니다: ${dup}`);
+        return { columns: names, rows: rows.map((r) => r.map((v) => text(v, '값', 2000))).filter((r) => r.some(Boolean)) };
+      };
+      if (key === 'POST /api/admin/sheets') {
+        const s = { id: newId(), ...sheetFields(null), ...sheetTable(body.columns, []), rev: 1, updatedAt: nowIso() };
+        db.sheets.push(s);
+        return s;
+      }
+      if ((m = /^(PUT|DELETE) \/api\/admin\/sheets\/(\w+)(\/table)?$/.exec(key))) {
+        const s = db.sheets.find((x) => x.id === m[2]) || fail('설정값 탭을 찾을 수 없습니다.');
+        if (m[1] === 'DELETE') db.sheets = db.sheets.filter((x) => x !== s);
+        else if (m[3]) Object.assign(s, sheetTable(body.columns, body.rows), { rev: s.rev + 1, updatedAt: nowIso() });
+        else Object.assign(s, sheetFields(s));
+        return s;
       }
       // --- 공지
       if (key === 'POST /api/admin/notices') {

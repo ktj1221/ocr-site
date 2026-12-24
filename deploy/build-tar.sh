@@ -19,8 +19,10 @@ echo "[2/3] 이미지 저장"
 rm -rf "$OUT" "$OUT.tar"
 mkdir -p "$OUT"
 podman save -o "$OUT/agentic-ocr-guide-image-$VERSION.tar" "$IMAGE"
-cp deploy/run.sh deploy/INSTALL.txt "$OUT/"
+cp deploy/run.sh deploy/install-k8s.sh deploy/config.env deploy/INSTALL.txt "$OUT/"
 cp -r deploy/k8s "$OUT/"
+chmod +x "$OUT/run.sh" "$OUT/install-k8s.sh"
+(cd "$OUT" && find . -type f ! -name config.env ! -name SHA256SUMS | sed "s#^\./##" | sort | xargs sha256sum > SHA256SUMS)
 
 echo "[3/3] 배포 묶음 생성"
 tar -C dist -cf "$OUT.tar" "agentic-ocr-guide-deploy-$VERSION"

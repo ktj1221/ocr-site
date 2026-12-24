@@ -11,4 +11,4 @@ resources:
 images:
   - name: agentic-ocr-guide
     newName: registry.example.internal/agentic-ocr-guide # [변경] 내부 레지스트리 주소
-    newTag: 1.2.0
+    newTag: 1.5.1

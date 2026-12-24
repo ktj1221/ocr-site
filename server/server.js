@@ -8,7 +8,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { pipeline } = require('node:stream/promises');
-const { Transform } = require('node:stream');
+const { Transform, Readable } = require('node:stream');
+const { crc32 } = require('node:zlib');
 
 const PORT = Number(process.env.PORT || 8080);
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, '..', 'data'));
@@ -39,6 +40,9 @@ let db = { guides: [], links: [], notices: [], files: {} };
 if (fs.existsSync(DB_PATH)) {
   db = Object.assign(db, JSON.parse(fs.readFileSync(DB_PATH, 'utf8')));
 }
+// 설정값 표: 처음 한 번만 기본 표를 만들어 둔다 (모두 지우면 다시 만들지 않는다)
+// id 고정: 첫 저장 전에 서버가 재시작돼도 작성 중이던 표를 저장할 수 있게 한다
+if (!db.sheets) db.sheets = [{ id: '0000000000000001', title: '서비스 설정', public: false, columns: ['서비스명', 'FOS 이미지 경로', '결과파일 경로', '서비스코드'], rows: [], rev: 1, updatedAt: new Date().toISOString() }];
 // 붙임 파일 기능이 없던 때 저장된 버전 보정
 for (const g of db.guides) for (const v of g.versions) v.attachments = v.attachments || [];
 
@@ -140,13 +144,21 @@ function sendJson(res, status, body) {
   res.end(buf);
 }
 
-async function readJson(req) {
+function sendErrorPage(res, status, message) {
+  const text = message.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+  const buf = Buffer.from(`<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>파일을 열 수 없습니다</title><link rel="stylesheet" href="/style.css"></head>
+<body><main class="view"><div class="empty"><strong>${text}</strong><p>가이드가 새 버전으로 바뀌었거나 삭제되었을 수 있습니다.</p><p class="retry"><a class="btn primary" href="/" target="_top">가이드 센터로 가기</a></p></div></main></body></html>`);
+  res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': buf.length, 'Cache-Control': 'no-store' });
+  res.end(buf);
+}
+
+async function readJson(req, max = 1024 * 1024) {
   if (!/^application\/json/i.test(req.headers['content-type'] || '')) throw bad('JSON 요청이 아닙니다.');
   const chunks = [];
   let size = 0;
   for await (const c of req) {
     size += c.length;
-    if (size > 1024 * 1024) throw new HttpError(413, '요청이 너무 큽니다.');
+    if (size > max) throw new HttpError(413, '요청이 너무 큽니다.');
     chunks.push(c);
   }
   try {
@@ -365,11 +377,13 @@ async function receiveUpload(req, res, query) {
   const dest = path.join(FILE_DIR, id);
   const hash = crypto.createHash('sha256');
   let size = 0;
+  let crc = 0;
   const meter = new Transform({
     transform(chunk, _enc, cb) {
       size += chunk.length;
       if (size > MAX_UPLOAD) return cb(new HttpError(413, `파일은 ${MAX_UPLOAD / 1024 / 1024}MB 이하만 가능합니다.`));
       hash.update(chunk);
+      crc = crc32(chunk, crc);
       cb(null, chunk);
     },
   });
@@ -389,6 +403,7 @@ async function receiveUpload(req, res, query) {
     size,
     mime: MIME[ext] || 'application/octet-stream',
     sha256: hash.digest('hex'),
+    crc,
     createdAt: nowIso(),
   };
   try {
@@ -419,17 +434,143 @@ function parseRange(header, size) {
   return start < size ? { start, end } : false;
 }
 
+// ---- 내려받는 파일 이름: 여러 가이드를 받아도 구분되도록 제목(과 버전)을 붙인다
+// 윈도우에서 쓸 수 없는 문자를 바꾸고 길이를 제한한다
+function safeName(name, max = 120) {
+  const cleaned = name.replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g, '_').trim();
+  const ext = path.extname(cleaned).slice(0, 20);
+  const base = [...cleaned.slice(0, cleaned.length - ext.length)].slice(0, max).join('');
+  return (base + ext).replace(/[. ]+$/, '') || '파일';
+}
+// 제목·버전의 점(v1.0)은 확장자가 아니므로 따로 다룬다
+const safeLabel = (text) => text.replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g, '_').trim().replace(/[. ]+$/, '') || '가이드';
+const versionLabel = (g, v) => safeLabel(`${g.title}_${v.version}`);
+const bodyName = (g, v) => versionLabel(g, v) + path.extname(db.files[v.fileId].name);
+
+function downloadName(id) {
+  const original = db.files[id].name;
+  for (const g of db.guides) {
+    for (const v of g.versions) {
+      if (v.fileId === id) return bodyName(g, v);
+      if (v.attachments.includes(id)) return `${versionLabel(g, v)}_붙임_${safeName(original, 80)}`;
+    }
+  }
+  const n = db.notices.find((x) => x.attachments.includes(id));
+  return n ? `${safeLabel(n.title)}_${safeName(original, 80)}` : original;
+}
+
+function disposition(kind, name) {
+  const fallback = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+  return `${kind}; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+}
+
+// ---- 본문 + 붙임 파일을 ZIP 하나로 전송
+// PDF·엑셀 등은 이미 압축된 형식이라 재압축하지 않고 담는다(STORE). 전체 크기를 미리 알 수 있어 진행률도 표시된다.
+const ZIP_LIMIT = 0xffffffff; // ZIP64 를 쓰지 않는 형식의 한계 (4GB)
+
+async function fileCrc(id) {
+  const f = db.files[id];
+  if (typeof f.crc === 'number') return f.crc;
+  // crc 를 기록하지 않던 때 올린 파일: 한 번 계산해 두면 다음 저장 때 함께 기록된다
+  let crc = 0;
+  for await (const chunk of fs.createReadStream(path.join(FILE_DIR, id))) crc = crc32(chunk, crc);
+  f.crc = crc;
+  return crc;
+}
+
+function zipHeaders(e) {
+  const name = Buffer.from(e.name, 'utf8');
+  const d = new Date(e.createdAt);
+  const common = Buffer.alloc(26); // 로컬 헤더와 중앙 디렉터리가 함께 쓰는 부분
+  common.writeUInt16LE(20, 0); // 필요 버전
+  common.writeUInt16LE(0x0800, 2); // 파일명 UTF-8
+  common.writeUInt16LE(0, 4); // STORE
+  common.writeUInt16LE((d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1), 6);
+  common.writeUInt16LE(((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate(), 8);
+  common.writeUInt32LE(e.crc, 10);
+  common.writeUInt32LE(e.size, 14);
+  common.writeUInt32LE(e.size, 18);
+  common.writeUInt16LE(name.length, 22);
+  const local = Buffer.concat([Buffer.from('PK\x03\x04', 'latin1'), common, name]);
+  const tail = Buffer.alloc(14); // 주석 길이, 디스크 번호, 속성 = 0
+  tail.writeUInt32LE(e.offset, 10);
+  const central = Buffer.concat([Buffer.from('PK\x01\x02', 'latin1'), Buffer.from([20, 0]), common, tail, name]);
+  return { local, central };
+}
+
+async function sendVersionZip(req, res, g, v) {
+  const root = versionLabel(g, v);
+  const entries = [];
+  if (v.fileId) entries.push({ id: v.fileId, name: `${root}/${bodyName(g, v)}` });
+  const used = new Set();
+  for (const id of v.attachments) {
+    const name = safeName(db.files[id].name);
+    const ext = path.extname(name);
+    let unique = name;
+    for (let i = 2; used.has(unique.toLowerCase()); i++) unique = `${name.slice(0, name.length - ext.length)} (${i})${ext}`;
+    used.add(unique.toLowerCase());
+    entries.push({ id, name: `${root}/붙임/${unique}` });
+  }
+  if (!entries.length) throw notFound('내려받을 파일이 없습니다.');
+
+  let offset = 0;
+  try {
+    for (const e of entries) {
+      e.createdAt = db.files[e.id].createdAt;
+      e.size = (await fs.promises.stat(path.join(FILE_DIR, e.id))).size;
+      e.crc = await fileCrc(e.id);
+      e.offset = offset;
+      if (offset + e.size > ZIP_LIMIT - 1024 * 1024) throw new HttpError(413, '전체 크기가 4GB를 넘어 한 번에 받을 수 없습니다. 파일을 하나씩 내려받으세요.');
+      Object.assign(e, zipHeaders(e));
+      offset += e.local.length + e.size;
+    }
+  } catch (err) {
+    if (err instanceof HttpError) throw err;
+    if (err.code === 'ENOENT') throw notFound('파일을 찾을 수 없습니다.');
+    if (err.syscall) throw storageError(err);
+    throw notFound('그 사이 파일이 바뀌었습니다. 새로고침한 뒤 다시 시도하세요.');
+  }
+  const directory = Buffer.concat(entries.map((e) => e.central));
+  const end = Buffer.alloc(22);
+  end.write('PK\x05\x06', 0, 'latin1');
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(directory.length, 12);
+  end.writeUInt32LE(offset, 16);
+
+  res.writeHead(200, {
+    'Content-Type': 'application/zip',
+    'Content-Length': offset + directory.length + end.length,
+    'Content-Disposition': disposition('attachment', root + '.zip'),
+    'Cache-Control': 'private, no-store',
+  });
+  if (req.method === 'HEAD') return res.end();
+  async function* body() {
+    for (const e of entries) {
+      yield e.local;
+      if (e.size) yield* fs.createReadStream(path.join(FILE_DIR, e.id));
+    }
+    yield directory;
+    yield end;
+  }
+  try {
+    await pipeline(Readable.from(body(), { objectMode: false }), res);
+  } catch (err) {
+    if (err.code !== 'ERR_STREAM_PREMATURE_CLOSE' && err.code !== 'ECONNRESET' && err.code !== 'EPIPE') console.error('[오류] ZIP 전송 실패:', g.id, err);
+    res.destroy();
+  }
+}
+
 async function sendFile(req, res, id, query) {
   const f = db.files[id];
   if (!f || !/^[0-9a-f]{16}$/.test(id)) throw notFound('파일을 찾을 수 없습니다.');
   if (!isAdmin(req) && !isPublicFile(id)) throw notFound('파일을 찾을 수 없습니다.');
   const full = path.join(FILE_DIR, id);
   const inline = f.mime !== 'application/octet-stream' && query.get('download') !== '1';
-  const fallback = f.name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
   const etag = `"${f.sha256.slice(0, 32)}"`;
   const headers = {
     'Content-Type': f.mime,
-    'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(f.name)}`,
+    'Content-Disposition': disposition(inline ? 'inline' : 'attachment', downloadName(id)),
     'Cache-Control': 'private, no-cache',
     'Accept-Ranges': 'bytes',
     ETag: etag,
@@ -522,12 +663,21 @@ route('GET', '/api/bootstrap', (req, res) => {
     admin,
     guides: db.guides.filter((g) => admin || (currentVersion(g) && !g.hidden)).map((g) => viewGuide(g, admin)),
     links: db.links,
+    sheets: db.sheets.filter((s) => admin || s.public),
     notices: db.notices
       .filter((n) => admin || noticeStatus(n) === 'active')
       .map(viewNotice)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
     maxUploadMb: MAX_UPLOAD / 1024 / 1024,
   });
+});
+
+// 본문+붙임 한 번에 받기. 일반 사용자는 공개된 현재 버전만 받을 수 있다
+route('GET', '/files/zip/:gid/:vid', (req, res, p) => {
+  const g = findGuide(p.gid);
+  const v = g.versions.find((x) => x.id === p.vid);
+  if (!v || (!isAdmin(req) && (g.hidden || v.id !== g.currentVersionId))) throw notFound('버전을 찾을 수 없습니다.');
+  return sendVersionZip(req, res, g, v);
 });
 
 route('GET', '/files/:id', (req, res, p, query) => sendFile(req, res, p.id, query));
@@ -578,7 +728,7 @@ route('PUT', '/api/admin/password', async (req, res) => {
 // 표시 순서 변경: 전체 id 를 원하는 순서로 보낸다
 route('PUT', '/api/admin/order', async (req, res) => {
   const body = await readJson(req);
-  if (body.kind !== 'guides' && body.kind !== 'links') throw bad('순서를 바꿀 수 없는 항목입니다.');
+  if (!['guides', 'links', 'sheets'].includes(body.kind)) throw bad('순서를 바꿀 수 없는 항목입니다.');
   const list = db[body.kind];
   const ids = Array.isArray(body.ids) ? body.ids : [];
   const sorted = ids.map((id) => list.find((x) => x.id === id));
@@ -730,7 +880,7 @@ route('DELETE', '/api/admin/guides/:id/versions/:vid', (_req, res, p) => {
   sendJson(res, 200, { guide: viewGuide(g, true) });
 });
 
-// 원복: 과거 버전을 다시 현재 버전으로 지정
+// 되돌리기: 과거 버전을 다시 현재 버전으로 지정
 route('POST', '/api/admin/guides/:id/rollback', async (req, res, p) => {
   const body = await readJson(req);
   const author = str(body.author, '작업자', { max: 50 });
@@ -779,6 +929,75 @@ route('PUT', '/api/admin/links/:id', async (req, res, p) => {
 
 route('DELETE', '/api/admin/links/:id', (_req, res, p) => {
   db.links = db.links.filter((x) => x.id !== p.id);
+  saveDb();
+  sendJson(res, 200, { ok: true });
+});
+
+// --- 설정값 표 (탭마다 표 하나. 열 이름은 columns, 값은 열 순서대로 rows 에 담는다)
+const MAX_SHEETS = 50;
+const MAX_COLUMNS = 30;
+const MAX_ROWS = 1000;
+
+const findSheet = (id) => {
+  const s = db.sheets.find((x) => x.id === id);
+  if (!s) throw notFound('설정값 탭을 찾을 수 없습니다.');
+  return s;
+};
+
+function sheetFields(body, own) {
+  const title = str(body.title, '탭 이름', { max: 50, required: true });
+  if (db.sheets.some((s) => s !== own && s.title.toLowerCase() === title.toLowerCase())) throw new HttpError(409, `같은 이름의 탭이 있습니다: ${title}`);
+  return { title, public: body.public === true };
+}
+
+function sheetTable(body) {
+  if (!Array.isArray(body.columns) || !Array.isArray(body.rows)) throw bad('표 형식이 올바르지 않습니다.');
+  if (!body.columns.length) throw bad('열은 1개 이상 있어야 합니다.');
+  if (body.columns.length > MAX_COLUMNS) throw bad(`열은 ${MAX_COLUMNS}개까지 만들 수 있습니다.`);
+  const columns = body.columns.map((c, i) => str(c, `${i + 1}번째 열 이름`, { max: 50, required: true }));
+  const names = columns.map((c) => c.toLowerCase());
+  const dup = columns.find((_c, i) => names.indexOf(names[i]) !== i);
+  if (dup) throw bad(`열 이름이 겹칩니다: ${dup}`);
+  const rows = body.rows
+    .map((r, i) => {
+      if (!Array.isArray(r) || r.length !== columns.length) throw bad('표 형식이 올바르지 않습니다.');
+      return r.map((v, j) => str(v, `${i + 1}번째 행의 ${columns[j]}`, { max: 2000 }));
+    })
+    .filter((r) => r.some(Boolean)); // 빈 행은 저장하지 않는다
+  if (rows.length > MAX_ROWS) throw bad(`행은 ${MAX_ROWS}개까지 저장할 수 있습니다.`);
+  return { columns, rows };
+}
+
+route('POST', '/api/admin/sheets', async (req, res) => {
+  const body = await readJson(req);
+  if (db.sheets.length >= MAX_SHEETS) throw bad(`탭은 ${MAX_SHEETS}개까지 만들 수 있습니다.`);
+  const s = { id: newId(), ...sheetFields(body, null), ...sheetTable({ columns: body.columns, rows: [] }), rev: 1, updatedAt: nowIso() };
+  db.sheets.push(s);
+  saveDb();
+  sendJson(res, 201, s);
+});
+
+route('PUT', '/api/admin/sheets/:id', async (req, res, p) => {
+  const body = await readJson(req);
+  const s = findSheet(p.id);
+  Object.assign(s, sheetFields(body, s));
+  saveDb();
+  sendJson(res, 200, s);
+});
+
+// 표 전체를 한 번에 저장한다. rev 로 다른 관리자가 먼저 고쳤는지 확인해 덮어쓰기를 막는다.
+route('PUT', '/api/admin/sheets/:id/table', async (req, res, p) => {
+  const body = await readJson(req, 8 * 1024 * 1024);
+  const s = findSheet(p.id);
+  if (body.rev !== s.rev) throw new HttpError(409, '그 사이 다른 관리자가 이 표를 수정했습니다. 새로고침해서 최신 내용을 확인한 뒤 다시 수정하세요.');
+  Object.assign(s, sheetTable(body), { rev: s.rev + 1, updatedAt: nowIso() });
+  saveDb();
+  sendJson(res, 200, s);
+});
+
+route('DELETE', '/api/admin/sheets/:id', (_req, res, p) => {
+  const s = findSheet(p.id);
+  db.sheets = db.sheets.filter((x) => x !== s);
   saveDb();
   sendJson(res, 200, { ok: true });
 });
@@ -864,6 +1083,8 @@ const server = http.createServer((req, res) => {
     if (res.headersSent) return res.destroy();
     // 업로드 도중 거절한 경우 남은 본문을 받지 않도록 연결을 닫는다
     if (!req.complete) res.setHeader('Connection', 'close');
+    // 파일 링크를 눌렀는데 실패한 경우: 브라우저에 JSON 대신 읽을 수 있는 안내를 보여준다
+    if (req.url.startsWith('/files/') && /text\/html/.test(req.headers.accept || '')) return sendErrorPage(res, status, status === 500 ? '서버 오류가 발생했습니다.' : err.message);
     sendJson(res, status, { error: status === 500 ? '서버 오류가 발생했습니다.' : err.message });
   });
 });

@@ -1,7 +1,7 @@
 'use strict';
 /* Agentic OCR 가이드 센터 - 화면 로직 (빌드 과정 없이 그대로 동작) */
 
-const state = { admin: false, guides: [], links: [], notices: [], maxUploadMb: 200 };
+const state = { admin: false, guides: [], links: [], sheets: [], notices: [], maxUploadMb: 200 };
 const CATEGORY = { user: '사용자 가이드', dev: '개발자 가이드' };
 const TABS = [
   ['user', '사용자 가이드'],
@@ -52,8 +52,12 @@ async function api(method, url, body) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    if (res.status === 401 && url !== '/api/admin/login') sessionExpired();
-    throw new Error(failMessage(res.status, data, '요청에 실패했습니다.'));
+    const err = new Error(failMessage(res.status, data, '요청에 실패했습니다.'));
+    if (res.status === 401 && url !== '/api/admin/login') {
+      err.handled = true; // 로그인 창이 대신 안내한다
+      sessionExpired();
+    }
+    throw err;
   }
   return data;
 }
@@ -72,8 +76,12 @@ function uploadFile(file, onProgress) {
       } catch {}
       if (xhr.status >= 200 && xhr.status < 300) resolve(data);
       else {
-        if (xhr.status === 401) sessionExpired();
-        reject(new Error(failMessage(xhr.status, data, '업로드에 실패했습니다.')));
+        const err = new Error(failMessage(xhr.status, data, '업로드에 실패했습니다.'));
+        if (xhr.status === 401) {
+          err.handled = true;
+          sessionExpired();
+        }
+        reject(err);
       }
     };
     xhr.onerror = () => reject(new Error('업로드 중 연결이 끊어졌습니다. 서버 상태나 파일 크기 제한을 확인한 뒤 다시 시도하세요.'));
@@ -100,7 +108,16 @@ const toLocalInput = (iso) => {
 };
 const fromLocalInput = (v) => (v ? new Date(v).toISOString() : null);
 
+// 주소를 http:// 없이 입력해도 받아 준다
+const fullUrl = (s) => {
+  const v = s.trim();
+  return v && !/^[a-z][a-z0-9+.-]*:\/\//i.test(v) && !/^[a-z]+:(?!\d)/i.test(v) ? 'http://' + v : v;
+};
+
 function toast(msg, isError) {
+  // 창이 열려 있으면 오류를 그 창 안에 남긴다 (잠깐 떴다 사라지면 놓치기 쉽다)
+  const top = modals[modals.length - 1];
+  if (isError && top) return top.showError(msg);
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.className = 'toast show' + (isError ? ' error' : '');
@@ -168,6 +185,7 @@ function markdown(text, files = []) {
     a.target = '_blank';
     a.rel = 'noopener noreferrer';
   });
+  box.querySelectorAll('pre').forEach((el) => (el.tabIndex = 0)); // 긴 코드를 키보드로도 옆으로 넘겨 볼 수 있게
   box.querySelectorAll('img').forEach((img) => {
     const src = img.getAttribute('src') || '';
     img.addEventListener('error', () => img.replaceWith(h('span', { class: 'img-missing' }, `이미지를 표시할 수 없습니다: ${img.alt || safeDecode(src.slice(0, 200))}`)));
@@ -192,6 +210,14 @@ function decodeText(buf) {
 const fileUrl = (f, download) => (MOCK ? MOCK.fileUrl(f) : `/files/${f.id}${download ? '?download=1' : ''}`);
 // 미리보기 모드의 blob 주소는 서버처럼 다운로드를 강제할 수 없어 download 속성으로 파일명을 지정한다
 const dlName = (f) => (MOCK ? f.name : null);
+// 본문+붙임이 2개 이상일 때만 ZIP 으로 묶어 받는다 (미리보기 모드는 서버가 없어 지원하지 않는다)
+const zipLink = (g, v, cls) => {
+  const files = [v.file, ...v.attachments].filter(Boolean);
+  if (MOCK || files.length < 2) return null;
+  const size = files.reduce((sum, f) => sum + f.size, 0);
+  if (size > 4 * 1024 ** 3 - 2 * 1024 ** 2) return null; // 서버의 ZIP 한계(4GB)
+  return h('a', { class: 'btn small ' + cls, href: `/files/zip/${g.id}/${v.id}`, title: '본문과 붙임 파일을 ZIP 하나로 받습니다' }, `전체 다운로드 (${files.length}개, ${fmtSize(size)})`);
+};
 const fileKind = (f) => {
   const ext = (f.name.split('.').pop() || '').toLowerCase();
   if (ext === 'pdf') return 'pdf';
@@ -245,18 +271,29 @@ function openModal({ title, body, actions = [], wide = false, guard = false, foo
       if (primary) primary.click();
     }
   };
-  const content = h('div', { class: 'modal-body' }, body);
+  const content = h('div', { class: 'modal-body', tabindex: 0 }, body);
   const dialog = h(
     'div',
-    { class: 'modal' + (wide ? ' wide' : ''), role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
+    { class: 'modal' + (wide ? ' wide' : '') + (wide === 'xl' ? ' xl' : ''), role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
     h('div', { class: 'modal-head' }, h('h2', {}, title), h('button', { class: 'icon-btn', type: 'button', 'aria-label': '닫기', onclick: () => void cancel() }, '✕')),
     content,
     footer
   );
-  if (guard) for (const type of ['input', 'change']) content.addEventListener(type, () => (self.dirty = true));
+  const errorBox = h('p', { class: 'modal-error', role: 'alert', hidden: true });
+  self.showError = (msg) => {
+    errorBox.textContent = msg;
+    errorBox.hidden = false;
+  };
+  for (const type of ['input', 'change'])
+    content.addEventListener(type, () => {
+      errorBox.hidden = true;
+      if (guard) self.dirty = true;
+    });
+  footer.before(errorBox);
   const overlay = h('div', { class: 'overlay' }, dialog);
   const onAction = (a) => async (e) => {
     const focused = document.activeElement;
+    errorBox.hidden = true;
     const work = a.onclick(e.currentTarget);
     if (!work || !work.then) return;
     // 업로드·저장이 끝날 때까지 입력을 막고 창을 닫지 못하게 한다
@@ -270,6 +307,7 @@ function openModal({ title, body, actions = [], wide = false, guard = false, foo
   };
   footer.append(...[footLeft].filter(Boolean), ...actions.map((a) => h('button', { class: 'btn ' + (a.kind || ''), type: 'button', onclick: onAction(a) }, a.label)));
   Object.assign(self, { close, cancel, dialog, overlay });
+  document.getElementById('toast').className = 'toast'; // 이전 알림이 새 창을 가리지 않게
   root.append(overlay);
   modals.push(self);
   document.addEventListener('keydown', onKey);
@@ -311,13 +349,14 @@ async function run(btn, fn) {
   try {
     return await fn();
   } catch (err) {
-    toast(err.message, true);
+    if (!err.handled) toast(err.message, true);
   } finally {
     if (btn) btn.disabled = false;
   }
 }
 
-const field = (label, control, hint) => h('label', { class: 'field' }, h('span', { class: 'field-label' }, label), control, hint && h('span', { class: 'hint' }, hint));
+const REQUIRED = () => h('span', { class: 'required' }, '필수');
+const field = (label, control, hint, required) => h('label', { class: 'field' }, h('span', { class: 'field-label' }, label, required && REQUIRED()), control, hint && h('span', { class: 'hint' }, hint));
 const defs = (rows) => h('dl', { class: 'defs' }, rows.filter(Boolean).map(([k, v]) => [h('dt', {}, k), h('dd', {}, v)]));
 
 // ------------------------------------------------------------ 데이터 로드
@@ -338,11 +377,14 @@ function render(keepScroll) {
   const r = currentRoute();
   const guide = r.name === 'guide' ? state.guides.find((g) => g.id === r.id) : null;
   const activeTab = guide ? guide.category : r.name;
+  // 설정값은 공개된 탭이 있을 때만 일반 사용자에게 보인다
+  const menu = [...TABS, (state.admin || state.sheets.length > 0) && ['settings', '설정값'], state.admin && ['admin', '관리']].filter(Boolean);
 
   document.getElementById('tabs').replaceChildren(
-    ...(state.admin ? [...TABS, ['admin', '관리']] : TABS).map(([key, label]) => h('a', { href: '#/' + key, class: 'tab' + (key === activeTab ? ' active' : ''), 'aria-current': key === activeTab ? 'page' : null }, label))
+    ...menu.map(([key, label]) => h('a', { href: '#/' + key, class: 'tab' + (key === activeTab ? ' active' : ''), 'aria-current': key === activeTab ? 'page' : null }, label))
   );
   document.getElementById('adminArea').replaceChildren(
+    h('button', { class: 'btn small ghost', onclick: helpDialog }, '도움말'),
     state.admin
       ? h('div', { class: 'admin-on' }, h('span', { class: 'badge admin' }, '관리자 모드'), h('button', { class: 'btn small', onclick: logout }, '로그아웃'))
       : h('button', { class: 'btn small ghost', onclick: () => loginDialog() }, '관리자')
@@ -353,6 +395,7 @@ function render(keepScroll) {
   if (r.name === 'guide') content = guide ? guideDetail(guide) : emptyBox('가이드를 찾을 수 없습니다.', '삭제되었거나 주소가 잘못되었습니다.');
   else if (r.name === 'notices') content = noticesPage();
   else if (r.name === 'links') content = linksPage();
+  else if (r.name === 'settings') content = settingsPage(r.id);
   else if (r.name === 'admin') content = state.admin ? adminPage() : emptyBox('관리자 전용 화면입니다.', '오른쪽 위 「관리자」로 로그인하세요.');
   else content = guideList(r.name === 'dev' ? 'dev' : 'user');
   view.replaceChildren(content);
@@ -361,7 +404,7 @@ function render(keepScroll) {
   const tabs = document.getElementById('tabs');
   const active = tabs.querySelector('.active');
   if (active) tabs.scrollLeft = active.offsetLeft - tabs.offsetLeft - (tabs.clientWidth - active.offsetWidth) / 2;
-  const tabName = [...TABS, ['admin', '관리']].find(([key]) => key === activeTab);
+  const tabName = menu.find(([key]) => key === activeTab);
   document.title = [guide ? guide.title : tabName && tabName[1], SITE_TITLE].filter(Boolean).join(' · ');
 }
 
@@ -444,7 +487,7 @@ function guideCard(g) {
     h(
       'a',
       { class: 'card-main', href: '#/guide/' + g.id },
-      h('div', { class: 'card-top' }, h('h3', {}, g.title), g.hidden && h('span', { class: 'badge' }, '비공개'), cur ? h('span', { class: 'badge version' }, cur.version) : h('span', { class: 'badge warn' }, '미게시')),
+      h('div', { class: 'card-top' }, h('h2', {}, g.title), g.hidden && h('span', { class: 'badge' }, '비공개'), cur ? h('span', { class: 'badge version' }, cur.version) : h('span', { class: 'badge warn' }, '미게시')),
       g.description && h('p', { class: 'card-desc' }, g.description),
       h('div', { class: 'card-meta' }, cur ? `${cur.type === 'url' ? '외부 링크' : cur.file ? cur.file.name : ''}${cur.attachments.length ? ` · 붙임 ${cur.attachments.length}개` : ''} · ${fmtDate(cur.createdAt)} 게시` : '업로드된 버전이 없어 일반 사용자에게 보이지 않습니다.')
     ),
@@ -479,7 +522,8 @@ function guideDetail(g) {
         h('span', {}, `게시 ${fmtDate(cur.createdAt)}`),
         cur.author && h('span', {}, `작성 ${cur.author}`),
         cur.file && h('span', {}, `${cur.file.name} (${fmtSize(cur.file.size)})`),
-        cur.file && h('a', { class: 'btn small', href: fileUrl(cur.file, true), download: dlName(cur.file) }, '다운로드'),
+        zipLink(g, cur, 'primary'),
+        cur.file && h('a', { class: 'btn small', href: fileUrl(cur.file, true), download: dlName(cur.file) }, cur.attachments.length ? '본문만 다운로드' : '다운로드'),
         cur.file && fileKind(cur.file) === 'pdf' && h('a', { class: 'btn small', href: fileUrl(cur.file), target: '_blank', rel: 'noopener' }, '새 창에서 열기')
       ),
     cur && cur.note && h('div', { class: 'note' }, h('b', {}, '이번 버전 변경 내용'), h('p', {}, cur.note)),
@@ -502,7 +546,7 @@ function guideBody(v) {
   const f = v.file;
   if (!f) return emptyBox('파일을 찾을 수 없습니다.');
   const kind = fileKind(f);
-  if (kind === 'pdf') return h('iframe', { class: 'pdf', src: fileUrl(f), title: f.name });
+  if (kind === 'pdf') return [h('p', { class: 'hint viewer-hint' }, '문서가 보이지 않으면 위의 「새 창에서 열기」를 누르거나 내려받아 확인하세요.'), h('iframe', { class: 'pdf', src: fileUrl(f), title: f.name })];
   if (kind === 'img') return h('img', { class: 'guide-img', src: fileUrl(f), alt: f.name });
   if (kind === 'md' || kind === 'txt') {
     const box = h('div', { class: 'doc' }, h('p', { class: 'muted' }, '불러오는 중…'));
@@ -516,7 +560,7 @@ function guideBody(v) {
   return h(
     'div',
     { class: 'linkout' },
-    h('p', {}, '이 형식은 화면에서 바로 볼 수 없습니다. 내려받아 확인하세요.'),
+    h('p', {}, '이 파일은 화면에서 바로 볼 수 없습니다. 내려받은 뒤 해당 프로그램(한글, 워드, 엑셀 등)으로 여세요.'),
     h('a', { class: 'btn primary', href: fileUrl(f, true), download: dlName(f) }, `${f.name} 다운로드 (${fmtSize(f.size)})`)
   );
 }
@@ -531,7 +575,7 @@ function guideForm(g, category) {
   const m = openModal({
     title: g ? '가이드 정보 수정' : '가이드 추가',
     guard: true,
-    body: h('form', { class: 'form', onsubmit: (e) => e.preventDefault() }, field('제목', title), field('구분', cat), field('설명', desc, '목록에 함께 표시되는 한두 줄 소개 (선택)'), h('div', { class: 'field' }, h('label', { class: 'check' }, open, ' 사용자 화면에 공개'), h('span', { class: 'hint' }, '끄면 삭제하지 않고 숨깁니다. 관리자에게만 보입니다.'))),
+    body: h('form', { class: 'form', onsubmit: (e) => e.preventDefault() }, field('제목', title, null, true), field('구분', cat), field('설명', desc, '목록에 함께 표시되는 한두 줄 소개 (선택)'), h('div', { class: 'field' }, h('label', { class: 'check' }, open, ' 사용자 화면에 공개'), h('span', { class: 'hint' }, '끄면 삭제하지 않고 숨깁니다. 관리자에게만 보입니다.'))),
     actions: [
       { label: '취소', onclick: () => void m.cancel() },
       {
@@ -638,8 +682,8 @@ function versionForm(g) {
   const version = h('input', { type: 'text', maxlength: 30, required: true, value: suggestVersion(curVer) });
   const note = h('textarea', { rows: 3, maxlength: 1000, placeholder: '예) 3장 API 응답 예시 수정' });
   const author = h('input', { type: 'text', maxlength: 50, value: localStorage.getItem('aocr-author') || '' });
-  const fileField = field('가이드 본문 파일', file, `PDF·Markdown·이미지·텍스트는 화면에서 바로 열리고, 그 외 형식은 다운로드로 제공됩니다. (최대 ${state.maxUploadMb}MB)`);
-  const urlField = field('가이드 사이트 주소', url, '다른 사이트에 있는 가이드를 연결합니다.');
+  const fileField = field('가이드 본문 파일', file, `PDF·이미지·텍스트·Markdown은 화면에서 바로 열리고, 한글(hwp)·워드·엑셀 등은 내려받아 보게 됩니다. (최대 ${state.maxUploadMb}MB)`, true);
+  const urlField = field('가이드 사이트 주소', url, '다른 사이트에 있는 가이드를 연결합니다. 주소창의 주소를 그대로 붙여 넣으세요.', true);
   urlField.hidden = true;
   const attach = attachmentPicker();
   const sync = () => {
@@ -658,9 +702,9 @@ function versionForm(g) {
       fileField,
       urlField,
       attach.node,
-      field('버전', version, curVer ? `현재 게시 버전: ${curVer}` : '첫 버전입니다.'),
-      field('변경 내용', note, '선택'),
-      field('작성자', author, '선택')
+      field('버전', version, curVer ? `지금 게시된 버전은 ${curVer} 입니다. 다음 번호를 자동으로 넣었으니 그대로 두어도 됩니다.` : '처음 올리는 것이면 그대로 두어도 됩니다.', true),
+      field('변경 내용', note, '사용자 화면에 「이번 버전 변경 내용」으로 표시됩니다. (선택)'),
+      field('작성자', author, '사용자 화면에 표시됩니다. (선택)')
     ),
     actions: [
       { label: '취소', onclick: () => void m.cancel() },
@@ -670,7 +714,8 @@ function versionForm(g) {
         onclick: () => {
           const isUrl = typeUrl.checked;
           if (!version.value.trim()) return toast('버전을 입력하세요.', true);
-          if (isUrl && !/^https?:\/\/\S+/i.test(url.value.trim())) return toast('http:// 또는 https:// 로 시작하는 주소를 입력하세요.', true);
+          url.value = fullUrl(url.value);
+          if (isUrl && !/^https?:\/\/\S+/i.test(url.value)) return toast('연결할 사이트 주소를 입력하세요.', true);
           if (!isUrl && !file.files[0]) return toast('업로드할 파일을 선택하세요.', true);
           if (!isUrl && file.files[0].size > state.maxUploadMb * 1024 * 1024) return toast(`파일은 ${state.maxUploadMb}MB 이하만 가능합니다.`, true);
           try {
@@ -711,7 +756,7 @@ function confirmPublish(g, input, formModal) {
       input.note && ['변경 내용', input.note],
       input.author && ['작성자', input.author],
     ]),
-    curVer && h('p', { class: 'hint' }, `기존 ${curVer} 버전은 사용자 화면에서 숨겨지며, 버전 이력에서 언제든 원복할 수 있습니다.`),
+    curVer && h('p', { class: 'hint' }, `기존 ${curVer} 버전은 사용자 화면에서 숨겨지며, 버전 이력에서 언제든 되돌릴 수 있습니다.`),
     progress,
     status
   );
@@ -759,12 +804,12 @@ function publishResult({ guide, version, previous }) {
       h('p', { class: 'ok' }, `✔ 「${guide.title}」 ${version.version} 버전이 게시되었습니다.`),
       defs([
         ['현재 버전', version.version],
-        ['이전 버전', previous ? `${previous} (숨김 처리, 원복 가능)` : '없음'],
+        ['이전 버전', previous ? `${previous} (숨김 처리, 되돌리기 가능)` : '없음'],
         ['게시 시각', fmtDate(version.createdAt)],
         version.file ? ['본문 파일', `${version.file.name} (${fmtSize(version.file.size)})`] : ['연결 주소', version.url],
         version.attachments.length > 0 && ['붙임 파일', version.attachments.map((x) => x.name).join('\n')],
-        version.file && ['SHA-256', h('code', { class: 'hash' }, version.file.sha256)],
-      ])
+      ]),
+      version.file && h('details', { class: 'hash-box' }, h('summary', {}, '파일 확인값 보기'), h('p', { class: 'hint' }, '올린 파일이 원본과 같은지 확인할 때 쓰는 값(SHA-256)입니다.'), h('code', { class: 'hash' }, version.file.sha256))
     ),
     actions: [
       { label: '닫기', onclick: () => m.close() },
@@ -784,7 +829,7 @@ async function historyDialog(g) {
   const box = h('div', {}, h('p', { class: 'muted' }, '불러오는 중…'));
   const m = openModal({ title: `버전 관리 — ${g.title}`, body: box, wide: true, actions: [{ label: '닫기', onclick: () => m.close() }] });
   const logLine = (e) => {
-    if (e.action === 'rollback') return `원복: ${e.from || '-'} → ${e.version}`;
+    if (e.action === 'rollback') return `되돌림: ${e.from || '-'} → ${e.version}`;
     if (e.action === 'replace') return `본문 교체: ${e.version}`;
     if (e.action === 'delete') return `삭제: ${e.version}${e.from ? ` (현재 버전 → ${e.from})` : ''}`;
     return `게시: ${e.from ? e.from + ' → ' : ''}${e.version}`;
@@ -807,12 +852,13 @@ async function historyDialog(g) {
           {},
           v.file ? h('a', { href: fileUrl(v.file, true), download: dlName(v.file) }, v.file.name) : h('a', { href: v.url, target: '_blank', rel: 'noopener noreferrer' }, '외부 링크 ↗'),
           v.note && h('div', { class: 'muted' }, v.note),
-          attachmentList(v.attachments)
+          attachmentList(v.attachments),
+          v.attachments.length > 0 && h('div', { class: 'row-zip' }, zipLink(g, v, ''))
         ),
         h(
           'td',
           { class: 'right actions' },
-          !isCur && h('button', { class: 'btn small', onclick: (e) => rollback(v, data, e.currentTarget) }, '이 버전으로 원복'),
+          !isCur && h('button', { class: 'btn small', onclick: (e) => rollback(v, data, e.currentTarget) }, '이 버전으로 되돌리기'),
           h('button', { class: 'btn small', onclick: () => versionEditForm(g, v, refresh) }, '수정'),
           h('button', { class: 'btn small danger-text', onclick: (e) => remove(v, data, e.currentTarget, refresh) }, '삭제')
         )
@@ -820,7 +866,7 @@ async function historyDialog(g) {
     });
     box.replaceChildren(
       data.versions.length
-        ? h('div', { class: 'table-scroll' }, h('table', { class: 'table' }, h('thead', {}, h('tr', {}, ['버전', '게시', '본문 · 붙임 파일', ''].map((t) => h('th', {}, t)))), h('tbody', {}, rows)))
+        ? h('div', { class: 'table-scroll' }, h('table', { class: 'table' }, h('thead', {}, h('tr', {}, ['버전', '게시', '본문 · 붙임 파일', '작업'].map((t) => h('th', { class: t === '작업' ? 'right' : null }, t)))), h('tbody', {}, rows)))
         : emptyBox('업로드된 버전이 없습니다.'),
       data.history.length > 0 && h('h3', { class: 'sub' }, '변경 기록'),
       h('ul', { class: 'log' }, data.history.map((e) => h('li', {}, h('span', { class: 'muted' }, fmtDate(e.at)), ' ', logLine(e), e.author ? ` (${e.author})` : '')))
@@ -829,14 +875,14 @@ async function historyDialog(g) {
   const rollback = async (v, data, btn) => {
     const cur = data.versions.find((x) => x.id === data.currentVersionId);
     const ok = await confirmDialog({
-      title: '버전 원복',
-      body: `사용자 화면에 표시되는 버전을 ${cur ? cur.version : '-'} 에서 ${v.version} (으)로 되돌립니다. 다른 버전은 삭제되지 않고 이력에 남습니다.`,
-      okLabel: `${v.version} (으)로 원복`,
+      title: '이전 버전으로 되돌리기',
+      body: `사용자 화면에 표시되는 버전을 바꿉니다. (${cur ? cur.version : '-'} → ${v.version}) 다른 버전은 삭제되지 않습니다.`,
+      okLabel: '되돌리기',
     });
     if (!ok) return;
     await run(btn, async () => {
       await api('POST', `/api/admin/guides/${g.id}/rollback`, { versionId: v.id, author: localStorage.getItem('aocr-author') || '' });
-      toast(`${v.version} 버전으로 원복했습니다.`);
+      toast(`${v.version} 버전으로 되돌렸습니다.`);
       await load();
       await draw();
     });
@@ -896,7 +942,7 @@ function versionEditForm(g, v, onSaved) {
       fileField,
       urlField,
       attach.node,
-      field('버전', version),
+      field('버전', version, null, true),
       field('변경 내용', note),
       field('작성자', author),
       progress
@@ -918,7 +964,7 @@ function versionEditForm(g, v, onSaved) {
             progress.hidden = main + extra === 0;
             if (picked && (!uploaded || uploaded.from !== picked)) uploaded = { from: picked, id: (await uploadFile(picked, (p) => (progress.value = p / (main + extra)))).id };
             const attachments = await attach.ids((p) => (progress.value = (main + p * extra) / (main + extra)));
-            await api('PUT', `/api/admin/guides/${g.id}/versions/${v.id}`, { type: isUrl ? 'url' : 'file', fileId: picked ? uploaded.id : undefined, version: version.value, url: url.value, note: note.value, author: author.value, attachments });
+            await api('PUT', `/api/admin/guides/${g.id}/versions/${v.id}`, { type: isUrl ? 'url' : 'file', fileId: picked ? uploaded.id : undefined, version: version.value, url: fullUrl(url.value), note: note.value, author: author.value, attachments });
             m.close();
             toast('버전 정보를 저장했습니다.');
             await onSaved();
@@ -949,6 +995,12 @@ function moveButtons(kind, item, peers) {
   return h('td', { class: 'moves' }, btn(-1, '▲', '위로', i === 0), btn(1, '▼', '아래로', i === peers.length - 1));
 }
 
+// 비밀번호 입력칸들을 함께 보이거나 가리는 선택란
+const showPassword = (...inputs) => {
+  const box = h('input', { type: 'checkbox', onchange: () => inputs.forEach((i) => (i.type = box.checked ? 'text' : 'password')) });
+  return h('label', { class: 'check' }, box, ' 비밀번호 표시');
+};
+
 function passwordForm() {
   const input = (autocomplete) => h('input', { type: 'password', autocomplete, maxlength: 200 });
   const current = input('current-password');
@@ -963,6 +1015,7 @@ function passwordForm() {
       field('현재 비밀번호', current),
       field('새 비밀번호', next, '8자 이상'),
       field('새 비밀번호 확인', again),
+      showPassword(current, next, again),
       h('p', { class: 'hint' }, '바꾸면 다른 PC의 관리자 로그인은 모두 해제됩니다. 비밀번호를 함께 쓰는 관리자에게 알려 주세요.')
     ),
     actions: [
@@ -990,7 +1043,7 @@ function adminPage() {
       { class: 'admin-section' },
       h('div', { class: 'admin-section-head' }, h('h2', {}, title, h('span', { class: 'muted' }, ` ${rows.length}건`)), h('button', { class: 'btn small primary', onclick: onAdd }, addLabel)),
       rows.length
-        ? h('div', { class: 'table-wrap' }, h('table', { class: 'table' }, h('thead', {}, h('tr', {}, headers.map((t) => h('th', {}, t)))), h('tbody', {}, rows)))
+        ? h('div', { class: 'table-wrap' }, h('table', { class: 'table' }, h('thead', {}, h('tr', {}, headers.map((t) => h('th', { class: t === '작업' ? 'right' : null }, t)))), h('tbody', {}, rows)))
         : emptyBox(emptyText)
     );
   const byCategory = Object.keys(CATEGORY).map((c) => state.guides.filter((g) => g.category === c));
@@ -1000,7 +1053,7 @@ function adminPage() {
       'tr',
       {},
       moveButtons('guides', g, byCategory.find((list) => list.includes(g))),
-      h('td', {}, CATEGORY[g.category]),
+      h('td', { class: 'nowrap' }, CATEGORY[g.category]),
       h('td', {}, h('a', { href: '#/guide/' + g.id }, g.title)),
       h('td', {}, cur ? h('span', { class: 'badge version' }, cur.version) : h('span', { class: 'badge warn' }, '미게시'), g.hidden && h('span', { class: 'badge' }, '비공개')),
       h('td', {}, cur ? (cur.file ? cur.file.name : '외부 링크') : '-', cur && cur.attachments.length > 0 && h('div', { class: 'muted' }, `붙임 ${cur.attachments.length}개`)),
@@ -1040,9 +1093,9 @@ function adminPage() {
     'section',
     {},
     pageHead('관리', '가이드·공지·관련 사이트를 한곳에서 등록·수정·삭제하고 표시 순서를 바꿉니다.', h('button', { class: 'btn', onclick: passwordForm }, '비밀번호 변경')),
-    section('가이드', '+ 가이드 추가', () => guideForm(null, 'user'), ['순서', '구분', '제목', '현재 버전', '본문 파일', '최근 변경', ''], guideRows, '등록된 가이드가 없습니다.'),
-    section('공지', '+ 공지 등록', () => noticeForm(null), ['제목', '상태', '게시 기간', '첨부', ''], noticeRows, '등록된 공지가 없습니다.'),
-    section('관련 사이트', '+ 사이트 추가', () => linkForm(null), ['순서', '이름', '주소', ''], linkRows, '등록된 사이트가 없습니다.')
+    section('가이드', '+ 가이드 추가', () => guideForm(null, 'user'), ['순서', '구분', '제목', '현재 버전', '본문 파일', '최근 변경', '작업'], guideRows, '등록된 가이드가 없습니다.'),
+    section('공지', '+ 공지 등록', () => noticeForm(null), ['제목', '상태', '게시 기간', '첨부', '작업'], noticeRows, '등록된 공지가 없습니다.'),
+    section('관련 사이트', '+ 사이트 추가', () => linkForm(null), ['순서', '이름', '주소', '작업'], linkRows, '등록된 사이트가 없습니다.')
   );
 }
 
@@ -1060,7 +1113,7 @@ function linksPage() {
             h(
               'article',
               { class: 'card' },
-              h('a', { class: 'card-main', href: l.url, target: '_blank', rel: 'noopener noreferrer' }, h('div', { class: 'card-top' }, h('h3', {}, l.title, ' ↗')), l.description && h('p', { class: 'card-desc' }, l.description), h('div', { class: 'card-meta url' }, l.url)),
+              h('a', { class: 'card-main', href: l.url, target: '_blank', rel: 'noopener noreferrer' }, h('div', { class: 'card-top' }, h('h2', {}, l.title, ' ↗')), l.description && h('p', { class: 'card-desc' }, l.description), h('div', { class: 'card-meta url' }, l.url)),
               state.admin &&
                 h('div', { class: 'admin-bar' }, h('button', { class: 'btn small', onclick: () => linkForm(l) }, '수정'), h('button', { class: 'btn small danger-text', onclick: () => deleteItem('links', l, '사이트 링크') }, '삭제'))
             )
@@ -1077,7 +1130,7 @@ function linkForm(l) {
   const m = openModal({
     title: l ? '사이트 수정' : '사이트 추가',
     guard: true,
-    body: h('form', { class: 'form', onsubmit: (e) => e.preventDefault() }, field('사이트 이름', title), field('주소', url), field('설명', desc, '선택')),
+    body: h('form', { class: 'form', onsubmit: (e) => e.preventDefault() }, field('사이트 이름', title, null, true), field('주소', url, '주소창의 주소를 그대로 붙여 넣으세요.', true), field('설명', desc, '선택')),
     actions: [
       { label: '취소', onclick: () => void m.cancel() },
       {
@@ -1085,7 +1138,7 @@ function linkForm(l) {
         kind: 'primary',
         onclick: (btn) =>
           run(btn, async () => {
-            const body = { title: title.value, url: url.value, description: desc.value };
+            const body = { title: title.value, url: fullUrl(url.value), description: desc.value };
             await (l ? api('PUT', '/api/admin/links/' + l.id, body) : api('POST', '/api/admin/links', body));
             m.close();
             await load();
@@ -1104,6 +1157,319 @@ async function deleteItem(kind, item, label) {
     await load();
     toast('삭제했습니다.');
   });
+}
+
+// ------------------------------------------------------------ 설정값 (탭마다 표 하나)
+const DEFAULT_COLUMNS = ['서비스명', 'FOS 이미지 경로', '결과파일 경로', '서비스코드'];
+const MAX_COLUMNS = 30;
+const MAX_ROWS = 1000;
+let sheetQuery = '';
+
+// HTTP 접속에서는 navigator.clipboard 를 쓸 수 없어 예전 방식으로 대신한다
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const area = h('textarea', { class: 'offscreen', value: text });
+    document.body.append(area);
+    area.select();
+    const ok = document.execCommand('copy');
+    area.remove();
+    if (!ok) return toast('복사하지 못했습니다. 값을 직접 선택해 복사하세요.', true);
+  }
+  toast('복사했습니다.');
+}
+
+// 엑셀 클립보드(탭 구분) 해석. 줄바꿈이 든 칸은 따옴표로 묶여 오므로 한 칸으로 합친다.
+function parseClipboard(text) {
+  const rows = [[]];
+  const re = /(?:"((?:[^"]|"")*)"(?=[\t\n]|$)|([^\t\n]*))(\t|\n|$)/gy;
+  let m;
+  while ((m = re.exec(text))) {
+    rows[rows.length - 1].push((m[1] !== undefined ? m[1].replace(/""/g, '"').replace(/\s*\n\s*/g, ' ') : m[2]).trim());
+    if (m[3] === '') break;
+    if (m[3] === '\n') rows.push([]);
+  }
+  return rows;
+}
+
+// 엑셀이 0012 를 12 로, 긴 숫자를 지수로, = 나 - 로 시작하는 값을 수식으로 바꾸지 않도록 문자로 지정한다
+const excelText = (v) => (v.length <= 250 && (/^0\d+$/.test(v) || /^\d{12,}$/.test(v) || /^[=+\-@]/.test(v)) ? `="${v.replace(/"/g, '""')}"` : v);
+
+function downloadCsv(s, rows) {
+  const line = (cells) => cells.map(excelText).map((v) => (/[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v)).join(',');
+  // 맨 앞 BOM: 엑셀에서 한글이 깨지지 않게 한다
+  const blob = new Blob(['\ufeff' + [s.columns, ...rows].map(line).join('\r\n')], { type: 'text/csv;charset=utf-8' });
+  const a = h('a', { href: URL.createObjectURL(blob), download: `${s.title.replace(/[\\/:*?"<>|]/g, '_')}_${fmtDate(new Date().toISOString()).slice(0, 10)}.csv` });
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  toast('다운로드를 시작했습니다. 엑셀에서 열 수 있습니다.');
+}
+
+function settingsPage(id) {
+  const s = state.sheets.find((x) => x.id === id) || state.sheets[0];
+  const head = pageHead('설정값', '서비스별 경로와 코드를 표로 관리합니다.', state.admin && h('button', { class: 'btn primary', onclick: () => sheetForm(null) }, '+ 탭 추가'));
+  if (!s) return h('section', {}, head, emptyBox('등록된 설정값이 없습니다.', state.admin ? '「탭 추가」로 첫 표를 만들어 보세요.' : ''));
+
+  const tabs = h(
+    'nav',
+    { class: 'subtabs', 'aria-label': '설정값 탭' },
+    state.sheets.map((x) => h('a', { href: '#/settings/' + x.id, class: 'subtab' + (x === s ? ' active' : ''), 'aria-current': x === s ? 'page' : null }, x.title, state.admin && !x.public && h('span', { class: 'badge' }, '비공개')))
+  );
+  const i = state.sheets.indexOf(s);
+  const move = (step, icon, label, disabled) => h('button', { class: 'btn small', type: 'button', disabled, 'data-move': `${s.id}:${step}`, 'aria-label': `${s.title} 탭 ${label}`, onclick: () => moveItem('sheets', s, state.sheets, step) }, icon);
+  const bar =
+    state.admin &&
+    h(
+      'div',
+      { class: 'admin-bar sheet-bar' },
+      h('button', { class: 'btn small primary', onclick: () => sheetEditor(s) }, '표 수정 (행·열 추가)'),
+      h('button', { class: 'btn small', onclick: () => sheetForm(s) }, '탭 이름·공개 설정'),
+      move(-1, '◀ 탭 앞으로', '앞으로', i === 0),
+      move(1, '탭 뒤로 ▶', '뒤로', i === state.sheets.length - 1),
+      h('button', { class: 'btn small danger-text', onclick: () => deleteSheet(s) }, '탭 삭제')
+    );
+
+  const count = h('span', { class: 'muted', role: 'status' });
+  const box = h('div', {});
+  let shown = s.rows;
+  const draw = () => {
+    // 값이 없는 탭에는 검색창이 없으므로 다른 탭에서 입력한 검색어를 적용하지 않는다
+    const words = (s.rows.length ? sheetQuery : '').normalize('NFC').toLowerCase().split(/\s+/).filter(Boolean);
+    shown = s.rows.filter((r) => words.every((w) => r.join('\n').normalize('NFC').toLowerCase().includes(w)));
+    count.textContent = words.length ? `검색 결과 ${shown.length}건` : `전체 ${s.rows.length}건`;
+    box.replaceChildren(
+      shown.length
+        ? h(
+            'div',
+            { class: 'table-wrap sheet', tabindex: 0, role: 'region', 'aria-label': `${s.title} 표` },
+            h(
+              'table',
+              { class: 'table' },
+              h('thead', {}, h('tr', {}, s.columns.map((c) => h('th', { scope: 'col' }, c)))),
+              h('tbody', {}, shown.map((r) => h('tr', {}, r.map((v, j) => h('td', {}, v ? h('div', { class: 'cell' }, h('span', {}, v), h('button', { class: 'copy', type: 'button', 'aria-label': `${s.columns[j]} 복사`, title: '복사', onclick: () => copyText(v) }, '복사')) : h('span', { class: 'muted' }, '-'))))))
+            )
+          )
+        : words.length
+          ? emptyBox('검색 결과가 없습니다.', '다른 검색어로 찾아보세요.')
+          : emptyBox('아직 입력된 값이 없습니다.', state.admin ? '「표 수정」을 눌러 서비스를 추가하세요. 엑셀에서 복사해 붙여 넣을 수도 있습니다.' : '')
+    );
+  };
+  const search = h('input', {
+    type: 'search',
+    placeholder: '서비스명, 경로, 코드 검색',
+    'aria-label': '설정값 검색',
+    value: sheetQuery,
+    oninput: () => {
+      sheetQuery = search.value;
+      draw();
+    },
+  });
+  draw();
+  return h(
+    'section',
+    {},
+    head,
+    tabs,
+    bar,
+    s.rows.length > 0 && h('div', { class: 'list-tools' }, search, count, h('button', { class: 'btn small', type: 'button', onclick: () => downloadCsv(s, shown) }, '엑셀용 파일(CSV) 받기')),
+    box,
+    h('p', { class: 'muted sheet-date' }, `최근 수정 ${fmtDate(s.updatedAt)}`)
+  );
+}
+
+function sheetForm(s) {
+  const title = h('input', { type: 'text', maxlength: 50, value: s ? s.title : '' });
+  const open = h('input', { type: 'checkbox', checked: s ? s.public : false });
+  const m = openModal({
+    title: s ? '탭 이름·공개 설정' : '설정값 탭 추가',
+    guard: true,
+    body: h(
+      'form',
+      { class: 'form', onsubmit: (e) => e.preventDefault() },
+      field('탭 이름', title, '예) 서비스 설정, 운영 서버, 개발 서버', true),
+      h('div', { class: 'field' }, h('label', { class: 'check' }, open, ' 사용자 화면에 공개'), h('span', { class: 'hint' }, '끄면 관리자에게만 보입니다. 공개하면 접속하는 누구나 볼 수 있으니 비밀번호나 인증키는 적지 마세요.')),
+      !s && h('p', { class: 'hint' }, `처음에는 ${DEFAULT_COLUMNS.join(', ')} 열로 만들어지고, 다음 화면에서 바로 바꿀 수 있습니다.`)
+    ),
+    actions: [
+      { label: '취소', onclick: () => void m.cancel() },
+      {
+        label: s ? '저장' : '추가하고 표 작성하기',
+        kind: 'primary',
+        onclick: (btn) =>
+          run(btn, async () => {
+            const body = { title: title.value, public: open.checked };
+            const saved = await (s ? api('PUT', '/api/admin/sheets/' + s.id, body) : api('POST', '/api/admin/sheets', { ...body, columns: DEFAULT_COLUMNS }));
+            m.close();
+            sheetQuery = '';
+            if (!s) history.replaceState(null, '', '#/settings/' + saved.id);
+            await load();
+            if (s) toast('저장했습니다.');
+            else sheetEditor(saved);
+          }),
+      },
+    ],
+  });
+}
+
+async function deleteSheet(s) {
+  const ok = await confirmDialog({ title: '설정값 탭 삭제', body: `「${s.title}」 탭과 안에 있는 ${s.rows.length}개 행이 모두 삭제됩니다. 되돌릴 수 없습니다.`, okLabel: '삭제', danger: true });
+  if (!ok) return;
+  await run(null, async () => {
+    await api('DELETE', '/api/admin/sheets/' + s.id);
+    await load();
+    toast('삭제했습니다.');
+  });
+}
+
+// 표 편집: 열·행 추가/삭제/순서 변경과 값 입력을 한 창에서 하고, 저장을 눌러야 반영된다
+function sheetEditor(s) {
+  const columns = s.columns.slice();
+  const rows = s.rows.map((r) => r.slice());
+  const addRow = () => rows.push(columns.map(() => ''));
+  if (!rows.length) addRow();
+  const box = h('div', { class: 'sheet-edit' });
+  const changed = () => box.dispatchEvent(new Event('input', { bubbles: true }));
+  const focusOn = (sel) => {
+    const el = box.querySelector(sel);
+    if (el) el.focus();
+  };
+  const swap = (list, a, b) => ([list[a], list[b]] = [list[b], list[a]]);
+  const update = (sel) => {
+    draw();
+    changed();
+    if (sel) focusOn(sel);
+  };
+  const tool = (icon, label, disabled, onclick, extra = {}) => h('button', { class: 'btn small move', type: 'button', 'aria-label': label, title: label, disabled, onclick, ...extra }, icon);
+
+  const newColumn = () => {
+    if (columns.length >= MAX_COLUMNS) return toast(`열은 ${MAX_COLUMNS}개까지 만들 수 있습니다.`, true);
+    columns.push('');
+    rows.forEach((r) => r.push(''));
+    update(`[data-col="${columns.length - 1}"]`);
+  };
+  const newRow = () => {
+    if (rows.length >= MAX_ROWS) return toast(`행은 ${MAX_ROWS}개까지 만들 수 있습니다.`, true);
+    addRow();
+    update(`[data-cell="${rows.length - 1}:0"]`);
+  };
+  const moveColumn = (j, step) => {
+    swap(columns, j, j + step);
+    rows.forEach((r) => swap(r, j, j + step));
+    update(`[data-col="${j + step}"]`);
+  };
+  const removeColumn = async (j) => {
+    if (columns.length === 1) return toast('열은 1개 이상 있어야 합니다.', true);
+    const used = rows.filter((r) => r[j].trim()).length;
+    if (used && !(await confirmDialog({ title: '열 삭제', body: `「${columns[j] || '이름 없는 열'}」 열과 입력된 값 ${used}개를 지웁니다. 표를 저장하면 되돌릴 수 없습니다.`, okLabel: '열 삭제', danger: true }))) return;
+    columns.splice(j, 1);
+    rows.forEach((r) => r.splice(j, 1));
+    update(`[data-col="${Math.min(j, columns.length - 1)}"]`);
+  };
+
+  // 엑셀에서 복사한 여러 칸을 붙여 넣으면 해당 칸부터 차례로 채운다
+  const paste = (e, i, j) => {
+    const text = e.clipboardData.getData('text/plain').replace(/\r\n?/g, '\n').replace(/\n$/, '');
+    if (!/[\t\n]/.test(text)) return;
+    e.preventDefault();
+    let cut = false;
+    parseClipboard(text).forEach((line, y) => {
+      if (i + y >= MAX_ROWS) return (cut = true);
+      while (rows.length <= i + y) addRow();
+      line.forEach((v, x) => {
+        if (j + x < columns.length) rows[i + y][j + x] = v;
+        else if (v) cut = true;
+      });
+    });
+    update(`[data-cell="${i}:${j}"]`);
+    if (cut) toast('표보다 큰 내용은 넣지 못했습니다. 열을 먼저 추가한 뒤 다시 붙여 넣으세요.', true);
+  };
+  const cellKey = (e, i, j) => {
+    if (e.key !== 'Enter' || e.isComposing) return;
+    e.preventDefault();
+    if (i + 1 < rows.length) focusOn(`[data-cell="${i + 1}:${j}"]`);
+    else newRow();
+  };
+
+  const draw = () => {
+    const left = box.scrollLeft;
+    const top = box.scrollTop;
+    box.replaceChildren(
+      h(
+        'table',
+        { class: 'table' },
+        h(
+          'thead',
+          {},
+          h(
+            'tr',
+            {},
+            h('th', { class: 'row-tools' }, '행'),
+            columns.map((c, j) =>
+              h(
+                'th',
+                {},
+                h('input', { type: 'text', maxlength: 50, value: c, placeholder: '열 이름', 'aria-label': `${j + 1}번째 열 이름`, 'data-col': j, oninput: (e) => (columns[j] = e.target.value) }),
+                h('div', { class: 'col-tools' }, tool('◀', '열을 왼쪽으로', j === 0, () => moveColumn(j, -1)), tool('▶', '열을 오른쪽으로', j === columns.length - 1, () => moveColumn(j, 1)), tool('삭제', `${c || '이름 없는'} 열 삭제`, false, () => removeColumn(j), { class: 'btn small move danger-text' }))
+              )
+            )
+          )
+        ),
+        h(
+          'tbody',
+          {},
+          rows.map((r, i) =>
+            h(
+              'tr',
+              {},
+              h(
+                'td',
+                { class: 'row-tools' },
+                h('span', { class: 'muted' }, i + 1),
+                tool('▲', `${i + 1}번째 행을 위로`, i === 0, () => (swap(rows, i, i - 1), update(`[data-cell="${i - 1}:0"]`))),
+                tool('▼', `${i + 1}번째 행을 아래로`, i === rows.length - 1, () => (swap(rows, i, i + 1), update(`[data-cell="${i + 1}:0"]`))),
+                tool('삭제', `${i + 1}번째 행 삭제`, false, () => (rows.splice(i, 1), rows.length || addRow(), update(`[data-cell="${Math.min(i, rows.length - 1)}:0"]`)), { class: 'btn small move danger-text' })
+              ),
+              r.map((v, j) => h('td', {}, h('input', { type: 'text', maxlength: 2000, value: v, title: v, 'aria-label': `${i + 1}번째 행 ${columns[j] || j + 1 + '번째 열'}`, 'data-cell': `${i}:${j}`, oninput: (e) => (rows[i][j] = e.target.value), onpaste: (e) => paste(e, i, j), onkeydown: (e) => cellKey(e, i, j) })))
+            )
+          )
+        )
+      )
+    );
+    box.scrollLeft = left;
+    box.scrollTop = top;
+  };
+  draw();
+
+  const m = openModal({
+    title: `표 수정 — ${s.title}`,
+    wide: 'xl',
+    guard: true,
+    body: [
+      h('div', { class: 'sheet-tools' }, h('button', { class: 'btn small', type: 'button', onclick: newRow }, '+ 행 추가'), h('button', { class: 'btn small', type: 'button', onclick: newColumn }, '+ 열 추가'), h('span', { class: 'hint' }, '엑셀에서 여러 칸을 복사해 붙여 넣을 수 있습니다. 「저장」을 눌러야 반영되고, 빈 행은 저장되지 않습니다.')),
+      box,
+    ],
+    actions: [
+      { label: '취소', onclick: () => void m.cancel() },
+      {
+        label: '저장',
+        kind: 'primary',
+        onclick: (btn) =>
+          run(btn, async () => {
+            const blank = columns.findIndex((c) => !c.trim());
+            if (blank >= 0) {
+              setTimeout(() => focusOn(`[data-col="${blank}"]`));
+              throw new Error(`${blank + 1}번째 열의 이름을 입력하세요.`);
+            }
+            await api('PUT', `/api/admin/sheets/${s.id}/table`, { rev: s.rev, columns, rows });
+            m.close();
+            await load();
+            toast('저장했습니다.');
+          }),
+      },
+    ],
+  });
+  focusOn('[data-cell="0:0"]');
 }
 
 // ------------------------------------------------------------ 공지
@@ -1133,7 +1499,7 @@ function noticesPage() {
                 h(
                   'div',
                   { class: 'card-top' },
-                  h('h3', {}, n.title),
+                  h('h2', {}, n.title),
                   state.admin && h('span', { class: 'badge ' + STATUS[n.status][1] }, STATUS[n.status][0]),
                   state.admin && n.popup && h('span', { class: 'badge' }, '팝업')
                 ),
@@ -1150,9 +1516,44 @@ function noticesPage() {
   );
 }
 
+// 공지 내용 입력: 문법을 몰라도 쓸 수 있게 버튼과 미리보기를 둔다
+function noticeEditor(area, files) {
+  area.setAttribute('aria-label', '내용');
+  const wrap = (before, after, sample) => {
+    const { selectionStart: a, selectionEnd: b, value } = area;
+    const text = value.slice(a, b) || sample;
+    area.setRangeText(before + text + after, a, b);
+    area.focus();
+    area.setSelectionRange(a + before.length, a + before.length + text.length);
+    area.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const list = () => {
+    const { selectionStart: a, selectionEnd: b, value } = area;
+    const from = value.lastIndexOf('\n', a - 1) + 1;
+    const lines = value.slice(from, b) || '항목';
+    const text = lines.split('\n').map((l) => '- ' + l).join('\n');
+    area.setRangeText(text, from, Math.max(b, from), 'end');
+    area.focus();
+    area.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const preview = h('div', { class: 'notice-preview', hidden: true });
+  const tool = (label, onclick) => h('button', { class: 'btn small', type: 'button', onclick }, label);
+  const tools = [tool('굵게', () => wrap('**', '**', '굵은 글자')), tool('목록', list), tool('링크', () => wrap('[', '](https://)', '표시할 글자'))];
+  const toggle = tool('미리보기', () => {
+    const show = preview.hidden;
+    if (show) preview.replaceChildren(area.value.trim() ? markdown(area.value, files()) : h('p', { class: 'muted' }, '입력한 내용이 없습니다.'));
+    preview.hidden = !show;
+    area.hidden = show;
+    tools.forEach((b) => (b.disabled = show));
+    toggle.textContent = show ? '계속 입력' : '미리보기';
+  });
+  return h('div', { class: 'field' }, h('span', { class: 'field-label' }, '내용'), h('div', { class: 'editor-tools' }, tools, toggle), area, preview, h('span', { class: 'hint' }, '글자를 선택하고 버튼을 누르면 꾸밀 수 있습니다. 줄바꿈은 입력한 대로 표시됩니다.'));
+}
+
 function noticeForm(n) {
   const title = h('input', { type: 'text', maxlength: 100, value: n ? n.title : '' });
   const body = h('textarea', { rows: 7, maxlength: 10000 }, n ? n.body : '');
+  const files = () => attach.files().filter((f) => f.id);
   const startAt = h('input', { type: 'datetime-local', value: n ? toLocalInput(n.startAt) : '' });
   const endAt = h('input', { type: 'datetime-local', value: n ? toLocalInput(n.endAt) : '' });
   const popup = h('input', { type: 'checkbox', checked: n ? n.popup : true });
@@ -1166,8 +1567,8 @@ function noticeForm(n) {
     body: h(
       'form',
       { class: 'form', onsubmit: (e) => e.preventDefault() },
-      field('제목', title),
-      field('내용', body, 'Markdown 문법을 쓸 수 있습니다.'),
+      field('제목', title, null, true),
+      noticeEditor(body, files),
       h('div', { class: 'row' }, field('게시 시작', startAt, '비우면 즉시 게시'), field('게시 종료', endAt, '비우면 계속 게시')),
       h('label', { class: 'check' }, popup, ' 접속 시 팝업으로 띄우기 (게시 기간 동안)'),
       attach.node,
@@ -1215,6 +1616,35 @@ function showPopups() {
   });
 }
 
+// ------------------------------------------------------------ 도움말
+function helpDialog() {
+  const section = (title, rows) => h('section', { class: 'help' }, h('h3', {}, title), h('dl', {}, rows.map(([q, a]) => [h('dt', {}, q), h('dd', {}, a)])));
+  const m = openModal({
+    title: '도움말',
+    wide: true,
+    body: [
+      section('가이드 보기', [
+        ['가이드 찾기', '위쪽 메뉴에서 「사용자 가이드」나 「개발자 가이드」를 고르고, 검색창에 제목이나 파일 이름의 일부를 입력하세요.'],
+        ['내려받기', '가이드를 열고 「전체 다운로드」를 누르면 본문과 붙임 파일이 압축 파일(ZIP) 하나로 저장됩니다. 받은 파일을 마우스 오른쪽 버튼으로 눌러 「압축 풀기」를 한 뒤 여세요.'],
+        ['받은 파일 위치', '보통 내 PC의 「다운로드」 폴더에 저장됩니다. 파일 이름은 가이드 제목으로 시작합니다.'],
+        ['문서가 보이지 않을 때', '「새 창에서 열기」나 다운로드를 이용하세요. 화면 전체가 이상하면 크롬(Chrome)이나 엣지(Edge) 최신 버전으로 접속하세요.'],
+        state.sheets.length > 0 && ['설정값 복사', '「설정값」 메뉴의 표에서 값 옆의 「복사」를 누르면 그대로 붙여 넣을 수 있습니다.'],
+        ['공지 다시 보기', '팝업을 닫았어도 「공지사항」 메뉴에서 다시 볼 수 있습니다.'],
+      ].filter(Boolean)),
+      state.admin &&
+        section('관리자', [
+          ['새 가이드 올리기', '「관리」 → 「+ 가이드 추가」에서 제목을 입력하고 파일을 고른 뒤 「게시」를 누르세요.'],
+          ['내용이 바뀌었을 때', '「새 버전」으로 새 파일을 올리세요. 이전 파일은 사용자에게 보이지 않지만 보관됩니다.'],
+          ['잘못 올렸을 때', '「버전 관리」에서 이전 버전의 「이 버전으로 되돌리기」를 누르면 바로 바뀝니다.'],
+          ['잠시 숨기기', '「수정」에서 「사용자 화면에 공개」를 끄세요. 삭제하면 되돌릴 수 없으니 숨기기를 먼저 고려하세요.'],
+          ['설정값 관리하기', '「설정값」 → 「표 수정」에서 행(서비스)과 열(항목)을 추가하세요. 엑셀에서 복사해 붙여 넣을 수도 있습니다.'],
+          ['공지 띄우기', '「+ 공지 등록」에서 기간을 정하면 그 기간에만 보입니다. 팝업으로 띄울지도 고를 수 있습니다.'],
+        ]),
+    ],
+    actions: [{ label: '닫기', kind: 'primary', onclick: () => m.close() }],
+  });
+}
+
 // ------------------------------------------------------------ 관리자 로그인
 // 서버 재시작·시간 만료로 로그인이 풀린 경우. 작성 중이던 창은 그대로 두고 그 위에 로그인 창을 띄운다.
 let loginOpen = false;
@@ -1235,7 +1665,8 @@ function loginDialog(message) {
       'form',
       { class: 'form', onsubmit: (e) => e.preventDefault() },
       message && h('p', {}, message),
-      field('관리자 비밀번호', pw, MOCK ? `미리보기 모드 비밀번호: ${MOCK.password}` : '가이드·공지·사이트 링크를 등록하고 관리할 수 있습니다.')
+      field('관리자 비밀번호', pw, MOCK ? `미리보기 모드 비밀번호: ${MOCK.password}` : '가이드·공지·사이트 링크를 등록하고 관리할 수 있습니다.'),
+      showPassword(pw)
     ),
     actions: [
       { label: '취소', onclick: () => void m.cancel() },
@@ -1268,6 +1699,15 @@ window.addEventListener('hashchange', () => {
   // 뒤로 가기 등으로 화면이 바뀌면 열린 창을 닫는다. 작성·업로드 중인 창이 있으면 그대로 둔다.
   if (!modals.some((m) => m.dirty || m.busy)) while (modals.length) modals[modals.length - 1].close();
   render();
+});
+
+// 내려받기를 누르면 어디에 저장되는지 알려준다
+document.addEventListener('click', (e) => {
+  const a = e.target.closest && e.target.closest('a[href]');
+  if (!a) return;
+  const href = a.getAttribute('href');
+  if (href.startsWith('/files/zip/')) toast('다운로드를 시작했습니다. 받은 ZIP 파일은 압축을 푼 뒤 여세요.');
+  else if (/^\/files\/.*download=1/.test(href)) toast('다운로드를 시작했습니다. 「다운로드」 폴더를 확인하세요.');
 });
 
 function start() {

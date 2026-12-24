@@ -185,13 +185,20 @@ fs.mkdirSync(dist, { recursive: true });
 console.log('[4/4] 배포 묶음 만들기');
 const lf = (rel) => Buffer.from(fs.readFileSync(path.join(ROOT, rel), 'utf8').replace(/\r\n/g, '\n'));
 const bundleTar = path.join(dist, BUNDLE + '.tar');
+const files = [
+  { name: `agentic-ocr-guide-image-${VERSION}.tar`, mode: 0o644, data: imageBuf },
+  { name: 'run.sh', mode: 0o755, data: lf('deploy/run.sh') },
+  { name: 'install-k8s.sh', mode: 0o755, data: lf('deploy/install-k8s.sh') },
+  { name: 'config.env', mode: 0o644, data: lf('deploy/config.env') },
+  { name: 'INSTALL.txt', mode: 0o644, data: lf('deploy/INSTALL.txt') },
+  ...fs.readdirSync(path.join(ROOT, 'deploy/k8s')).map((f) => ({ name: 'k8s/' + f, mode: 0o644, data: lf('deploy/k8s/' + f) })),
+];
+// 옮기는 도중 손상됐는지 확인하는 목록. config.env 는 사용자가 고치는 파일이라 뺀다.
+const sums = files.filter((f) => f.name !== 'config.env').map((f) => `${sha256(f.data)}  ${f.name}\n`).join('');
 writeTarFile(bundleTar, [
   { name: BUNDLE + '/', mode: 0o755, dir: true },
-  { name: `${BUNDLE}/agentic-ocr-guide-image-${VERSION}.tar`, mode: 0o644, data: imageBuf },
-  { name: `${BUNDLE}/run.sh`, mode: 0o755, data: lf('deploy/run.sh') },
-  { name: `${BUNDLE}/INSTALL.txt`, mode: 0o644, data: lf('deploy/INSTALL.txt') },
-  { name: `${BUNDLE}/k8s/`, mode: 0o755, dir: true },
-  ...fs.readdirSync(path.join(ROOT, 'deploy/k8s')).map((f) => ({ name: `${BUNDLE}/k8s/${f}`, mode: 0o644, data: lf('deploy/k8s/' + f) })),
+  { name: BUNDLE + '/k8s/', mode: 0o755, dir: true },
+  ...[...files, { name: 'SHA256SUMS', mode: 0o644, data: Buffer.from(sums) }].map((f) => ({ ...f, name: `${BUNDLE}/${f.name}` })),
 ]);
 
 const size = (fs.statSync(bundleTar).size / 1024 / 1024).toFixed(1);
