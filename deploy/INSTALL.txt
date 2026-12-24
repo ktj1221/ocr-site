@@ -1,0 +1,37 @@
+Agentic OCR 가이드 센터 - 폐쇄망 설치 안내
+==========================================
+
+이 묶음에는 실행에 필요한 것이 모두 들어 있습니다. (인터넷 연결 불필요)
+  - agentic-ocr-guide-image-<버전>.tar : 컨테이너 이미지 (Node.js 런타임 + 사이트)
+  - run.sh                              : 설치/업데이트 스크립트
+  - INSTALL.txt                         : 이 문서
+
+1. 설치
+   tar -xf agentic-ocr-guide-deploy-<버전>.tar
+   cd agentic-ocr-guide-deploy-<버전>
+   chmod +x run.sh
+   ADMIN_PASSWORD='관리자비밀번호' ./run.sh
+
+   접속 주소: http://<서버주소>:8080
+   포트 변경: HOST_PORT=9000 ADMIN_PASSWORD='...' ./run.sh
+   업로드 용량 제한(MB, 기본 200): MAX_UPLOAD_MB=500
+
+2. 업데이트
+   새 버전 묶음을 풀고 같은 방법으로 run.sh 를 실행합니다.
+   컨테이너만 교체되며 가이드/공지/첨부파일은 볼륨에 그대로 남습니다.
+
+3. 데이터
+   모든 데이터는 podman 볼륨 agentic-ocr-guide-data 에 저장됩니다.
+   백업: podman volume export agentic-ocr-guide-data -o guide-backup.tar
+   복구: podman volume import agentic-ocr-guide-data guide-backup.tar
+
+4. 운영
+   상태 확인: podman ps / curl http://localhost:8080/healthz
+   로그:      podman logs -f agentic-ocr-guide
+   중지:      podman stop agentic-ocr-guide
+   서버 재부팅 후 자동 시작(rootless):
+     loginctl enable-linger $USER
+     systemctl --user enable --now podman-restart.service
+
+5. 방화벽
+   사용자 PC에서 접속하려면 HOST_PORT(기본 8080)를 열어야 합니다.

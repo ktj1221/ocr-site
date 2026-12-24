@@ -1,0 +1,270 @@
+'use strict';
+/*
+ * 미리보기(서버 없음) 모드용 가짜 백엔드.
+ * deploy/build-static.mjs 가 만드는 단일 HTML 에만 포함된다. (서버 버전 index.html 에서는 쓰지 않음)
+ * 목록 정보는 localStorage, 업로드 파일은 IndexedDB 에 저장하므로 "이 브라우저에서만" 보인다.
+ * 동작 규칙은 server/server.js 와 같게 유지할 것.
+ */
+(function () {
+  const DB_KEY = 'aocr-preview-db';
+  const ADMIN_KEY = 'aocr-preview-admin';
+  const PASSWORD = 'admin';
+  const MAX_UPLOAD_MB = 50;
+
+  let db = { guides: [], links: [], notices: [], files: {} };
+  try {
+    db = Object.assign(db, JSON.parse(localStorage.getItem(DB_KEY) || '{}'));
+  } catch {}
+  for (const g of db.guides) for (const v of g.versions) v.attachments = v.attachments || [];
+  const versionFileIds = (v) => (v.fileId ? [v.fileId, ...v.attachments] : [...v.attachments]);
+  const attachmentIds = (list, max) => {
+    const ids = Array.isArray(list) ? [...new Set(list)].filter((id) => db.files[id]) : [];
+    if (ids.length > max) fail(`첨부파일은 ${max}개까지 가능합니다.`);
+    return ids;
+  };
+  const save = () => localStorage.setItem(DB_KEY, JSON.stringify(db));
+  const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
+  const nowIso = () => new Date().toISOString();
+  const fail = (msg) => {
+    throw new Error(msg);
+  };
+
+  // ---------------------------------------------------------- 파일 저장 (IndexedDB)
+  const urls = {}; // fileId -> blob: 주소
+  const idb = new Promise((resolve, reject) => {
+    const r = indexedDB.open('aocr-preview', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('files');
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+  const tx = async (mode, fn) => {
+    const store = (await idb).transaction('files', mode).objectStore('files');
+    return new Promise((resolve, reject) => {
+      const r = fn(store);
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+    });
+  };
+  const ready = (async () => {
+    const keys = await tx('readonly', (s) => s.getAllKeys());
+    const blobs = await tx('readonly', (s) => s.getAll());
+    keys.forEach((k, i) => (urls[k] = URL.createObjectURL(blobs[i])));
+  })().catch(() => {});
+
+  function removeFile(id) {
+    delete db.files[id];
+    if (urls[id]) URL.revokeObjectURL(urls[id]);
+    delete urls[id];
+    tx('readwrite', (s) => s.delete(id)).catch(() => {});
+  }
+
+  const MIME = { pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', txt: 'text/plain', md: 'text/plain', markdown: 'text/plain' };
+
+  async function upload(file, onProgress) {
+    if (file.size === 0) fail('빈 파일은 업로드할 수 없습니다.');
+    if (file.size > MAX_UPLOAD_MB * 1024 * 1024) fail(`미리보기 모드에서는 ${MAX_UPLOAD_MB}MB 이하만 가능합니다.`);
+    const ext = (file.name.split('.').pop() || '').toLowerCase();
+    const mime = MIME[ext] || 'application/octet-stream';
+    const buf = await file.arrayBuffer();
+    let sha256 = '(미리보기 모드에서는 계산하지 않음)';
+    if (crypto.subtle) {
+      sha256 = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', buf)), (b) => b.toString(16).padStart(2, '0')).join('');
+    }
+    const id = newId();
+    const blob = new Blob([buf], { type: mime });
+    await tx('readwrite', (s) => s.put(blob, id));
+    urls[id] = URL.createObjectURL(blob);
+    db.files[id] = { name: file.name, size: file.size, mime, sha256, createdAt: nowIso() };
+    save();
+    if (onProgress) onProgress(1);
+    return viewFile(id);
+  }
+
+  // ---------------------------------------------------------- 조회용 변환 (server.js 와 동일)
+  const isAdmin = () => sessionStorage.getItem(ADMIN_KEY) === '1';
+  const viewFile = (id) => {
+    const f = db.files[id];
+    return f ? { id, name: f.name, size: f.size, mime: f.mime, sha256: f.sha256 } : null;
+  };
+  const viewVersion = (v) => ({ id: v.id, version: v.version, type: v.type, url: v.url || null, note: v.note, author: v.author, createdAt: v.createdAt, file: v.fileId ? viewFile(v.fileId) : null, attachments: v.attachments.map(viewFile).filter(Boolean) });
+  const currentVersion = (g) => g.versions.find((v) => v.id === g.currentVersionId) || null;
+  const viewGuide = (g, admin) => {
+    const cur = currentVersion(g);
+    const out = { id: g.id, title: g.title, category: g.category, description: g.description, updatedAt: g.updatedAt, current: cur ? viewVersion(cur) : null };
+    if (admin) out.versionCount = g.versions.length;
+    return out;
+  };
+  const noticeStatus = (n) => {
+    const now = Date.now();
+    if (n.startAt && Date.parse(n.startAt) > now) return 'scheduled';
+    if (n.endAt && Date.parse(n.endAt) < now) return 'ended';
+    return 'active';
+  };
+  const viewNotice = (n) => ({ ...n, status: noticeStatus(n), attachments: n.attachments.map(viewFile).filter(Boolean) });
+
+  const text = (v, label, max, required) => {
+    const s = typeof v === 'string' ? v.trim() : '';
+    if (required && !s) fail(`${label}을(를) 입력하세요.`);
+    if (s.length > max) fail(`${label}은(는) ${max}자 이내여야 합니다.`);
+    return s;
+  };
+  const httpUrl = (v, label) => {
+    const s = text(v, label, 2000, true);
+    let u;
+    try {
+      u = new URL(s);
+    } catch {
+      fail(`${label} 형식이 올바르지 않습니다. (http:// 또는 https:// 로 시작)`);
+    }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') fail(`${label}: http 또는 https 주소만 가능합니다.`);
+    return u.href;
+  };
+  const findGuide = (id) => db.guides.find((g) => g.id === id) || fail('가이드를 찾을 수 없습니다.');
+  const guideFields = (b) => ({
+    title: text(b.title, '제목', 100, true),
+    category: b.category === 'dev' ? 'dev' : 'user',
+    description: text(b.description, '설명', 500),
+  });
+  const linkFields = (b) => ({ title: text(b.title, '사이트 이름', 100, true), url: httpUrl(b.url, '주소'), description: text(b.description, '설명', 300) });
+  const noticeFields = (b) => {
+    const startAt = b.startAt || null;
+    const endAt = b.endAt || null;
+    if (startAt && endAt && startAt > endAt) fail('게시 종료일이 시작일보다 빠릅니다.');
+    const attachments = attachmentIds(b.attachments, 10);
+    return { title: text(b.title, '제목', 100, true), body: text(b.body, '내용', 10000), startAt, endAt, popup: b.popup !== false, attachments };
+  };
+
+  // ---------------------------------------------------------- API
+  async function api(method, url, body = {}) {
+    await ready;
+    const key = `${method} ${url}`;
+    let m;
+
+    if (key === 'GET /api/bootstrap') {
+      const admin = isAdmin();
+      return {
+        admin,
+        guides: db.guides.filter((g) => admin || currentVersion(g)).map((g) => viewGuide(g, admin)),
+        links: db.links,
+        notices: db.notices.filter((n) => admin || noticeStatus(n) === 'active').map(viewNotice).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+        maxUploadMb: MAX_UPLOAD_MB,
+      };
+    }
+    if (key === 'POST /api/admin/login') {
+      if (body.password !== PASSWORD) fail('비밀번호가 올바르지 않습니다.');
+      sessionStorage.setItem(ADMIN_KEY, '1');
+      return { ok: true };
+    }
+    if (key === 'POST /api/admin/logout') {
+      sessionStorage.removeItem(ADMIN_KEY);
+      return { ok: true };
+    }
+    if (!isAdmin()) fail('관리자 로그인이 필요합니다.');
+
+    try {
+      // --- 가이드
+      if (key === 'POST /api/admin/guides') {
+        const g = { id: newId(), ...guideFields(body), currentVersionId: null, versions: [], history: [], createdAt: nowIso(), updatedAt: nowIso() };
+        db.guides.push(g);
+        return viewGuide(g, true);
+      }
+      if ((m = /^(PUT|DELETE) \/api\/admin\/guides\/(\w+)$/.exec(key))) {
+        const g = findGuide(m[2]);
+        if (m[1] === 'PUT') return viewGuide(Object.assign(g, guideFields(body)), true);
+        db.guides = db.guides.filter((x) => x !== g);
+        g.versions.forEach((v) => versionFileIds(v).forEach(removeFile));
+        return { ok: true };
+      }
+      if ((m = /^GET \/api\/admin\/guides\/(\w+)\/versions$/.exec(key))) {
+        const g = findGuide(m[1]);
+        return { currentVersionId: g.currentVersionId, versions: g.versions.map(viewVersion).reverse(), history: g.history.slice().reverse() };
+      }
+      if ((m = /^POST \/api\/admin\/guides\/(\w+)\/versions$/.exec(key))) {
+        const g = findGuide(m[1]);
+        const version = text(body.version, '버전', 30, true);
+        if (g.versions.some((v) => v.version.toLowerCase() === version.toLowerCase())) fail(`이미 등록된 버전입니다: ${version}`);
+        const v = { id: newId(), version, type: body.type === 'url' ? 'url' : 'file', fileId: null, url: null, attachments: attachmentIds(body.attachments, 20), note: text(body.note, '변경 내용', 1000), author: text(body.author, '작성자', 50), createdAt: nowIso() };
+        if (v.type === 'url') v.url = httpUrl(body.url, '링크 주소');
+        else if (!db.files[body.fileId]) fail('업로드된 파일을 찾을 수 없습니다.');
+        else v.fileId = body.fileId;
+        const prev = currentVersion(g);
+        g.versions.push(v);
+        g.currentVersionId = v.id;
+        g.updatedAt = v.createdAt;
+        g.history.push({ at: v.createdAt, action: 'publish', version, from: prev ? prev.version : null, author: v.author });
+        return { guide: viewGuide(g, true), version: viewVersion(v), previous: prev ? prev.version : null };
+      }
+      if ((m = /^(PUT|DELETE) \/api\/admin\/guides\/(\w+)\/versions\/(\w+)$/.exec(key))) {
+        const g = findGuide(m[2]);
+        const v = g.versions.find((x) => x.id === m[3]) || fail('버전을 찾을 수 없습니다.');
+        if (m[1] === 'PUT') {
+          const version = text(body.version, '버전', 30, true);
+          if (g.versions.some((x) => x !== v && x.version.toLowerCase() === version.toLowerCase())) fail(`이미 등록된 버전입니다: ${version}`);
+          const attachments = attachmentIds(body.attachments, 20);
+          const url = v.type === 'url' ? httpUrl(body.url, '링크 주소') : null;
+          const removed = v.attachments.filter((id) => !attachments.includes(id));
+          Object.assign(v, { version, note: text(body.note, '변경 내용', 1000), author: text(body.author, '작성자', 50), url, attachments });
+          removed.forEach(removeFile);
+          if (v.id === g.currentVersionId) g.updatedAt = nowIso();
+          return { guide: viewGuide(g, true), version: viewVersion(v) };
+        }
+        g.versions = g.versions.filter((x) => x !== v);
+        versionFileIds(v).forEach(removeFile);
+        const entry = { at: nowIso(), action: 'delete', version: v.version, from: null, author: '' };
+        if (g.currentVersionId === v.id) {
+          const next = g.versions[g.versions.length - 1] || null;
+          g.currentVersionId = next ? next.id : null;
+          g.updatedAt = entry.at;
+          entry.from = next ? next.version : null;
+        }
+        g.history.push(entry);
+        return { guide: viewGuide(g, true) };
+      }
+      if ((m = /^POST \/api\/admin\/guides\/(\w+)\/rollback$/.exec(key))) {
+        const g = findGuide(m[1]);
+        const target = g.versions.find((v) => v.id === body.versionId) || fail('버전을 찾을 수 없습니다.');
+        if (target.id === g.currentVersionId) fail('이미 현재 버전입니다.');
+        const prev = currentVersion(g);
+        g.currentVersionId = target.id;
+        g.updatedAt = nowIso();
+        g.history.push({ at: g.updatedAt, action: 'rollback', version: target.version, from: prev ? prev.version : null, author: text(body.author, '작업자', 50) });
+        return { guide: viewGuide(g, true) };
+      }
+      // --- 관련 사이트
+      if (key === 'POST /api/admin/links') {
+        const link = { id: newId(), ...linkFields(body) };
+        db.links.push(link);
+        return link;
+      }
+      if ((m = /^(PUT|DELETE) \/api\/admin\/links\/(\w+)$/.exec(key))) {
+        const link = db.links.find((x) => x.id === m[2]) || fail('찾을 수 없습니다.');
+        if (m[1] === 'PUT') return Object.assign(link, linkFields(body));
+        db.links = db.links.filter((x) => x !== link);
+        return { ok: true };
+      }
+      // --- 공지
+      if (key === 'POST /api/admin/notices') {
+        const n = { id: newId(), ...noticeFields(body), createdAt: nowIso(), updatedAt: nowIso() };
+        db.notices.push(n);
+        return viewNotice(n);
+      }
+      if ((m = /^(PUT|DELETE) \/api\/admin\/notices\/(\w+)$/.exec(key))) {
+        const n = db.notices.find((x) => x.id === m[2]) || fail('찾을 수 없습니다.');
+        const before = n.attachments;
+        if (m[1] === 'PUT') {
+          Object.assign(n, noticeFields(body), { updatedAt: nowIso() });
+          before.filter((id) => !n.attachments.includes(id)).forEach(removeFile);
+          return viewNotice(n);
+        }
+        db.notices = db.notices.filter((x) => x !== n);
+        before.forEach(removeFile);
+        return { ok: true };
+      }
+      fail('미리보기 모드에서 지원하지 않는 요청입니다.');
+    } finally {
+      save();
+    }
+  }
+
+  window.AOCR_MOCK = { api, upload, fileUrl: (f) => urls[f.id] || '#', password: PASSWORD };
+})();

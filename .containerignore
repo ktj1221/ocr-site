@@ -1,0 +1,8 @@
+.git
+.bkit
+.claude
+data
+dist
+deploy
+node_modules
+*.md

@@ -1,0 +1,34 @@
+# Build the offline deployment tar on Windows (needs podman with a running machine + internet).
+#   powershell -ExecutionPolicy Bypass -File deploy\build-tar.ps1
+# Output: dist\agentic-ocr-guide-deploy-<version>.tar
+param([string]$Platform = "linux/amd64")
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+Set-Location $root
+
+$version = (Get-Content package.json -Raw -Encoding UTF8 | ConvertFrom-Json).version
+$image = "localhost/agentic-ocr-guide:$version"
+$name = "agentic-ocr-guide-deploy-$version"
+$out = Join-Path "dist" $name
+
+Write-Host "[1/3] Build image: $image ($Platform)"
+podman build --platform $Platform -t $image -f Containerfile .
+if ($LASTEXITCODE -ne 0) { throw "podman build failed" }
+
+Write-Host "[2/3] Save image"
+if (Test-Path $out) { Remove-Item -Recurse -Force $out }
+if (Test-Path "$out.tar") { Remove-Item -Force "$out.tar" }
+New-Item -ItemType Directory -Force $out | Out-Null
+podman save -o (Join-Path $out "agentic-ocr-guide-image-$version.tar") $image
+if ($LASTEXITCODE -ne 0) { throw "podman save failed" }
+Copy-Item deploy\run.sh, deploy\INSTALL.txt $out
+
+Write-Host "[3/3] Create bundle"
+tar -C dist -cf "$out.tar" $name
+if ($LASTEXITCODE -ne 0) { throw "tar failed" }
+Remove-Item -Recurse -Force $out
+
+Write-Host ""
+Write-Host "Done: $out.tar"
+Write-Host "Copy this single file to the closed-network server and follow INSTALL.txt."
