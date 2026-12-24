@@ -20,6 +20,7 @@ rm -rf "$OUT" "$OUT.tar"
 mkdir -p "$OUT"
 podman save -o "$OUT/agentic-ocr-guide-image-$VERSION.tar" "$IMAGE"
 cp deploy/run.sh deploy/INSTALL.txt "$OUT/"
+cp -r deploy/k8s "$OUT/"
 
 echo "[3/3] 배포 묶음 생성"
 tar -C dist -cf "$OUT.tar" "agentic-ocr-guide-deploy-$VERSION"

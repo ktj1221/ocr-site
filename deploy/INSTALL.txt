@@ -5,6 +5,9 @@ Agentic OCR 가이드 센터 - 폐쇄망 설치 안내
   - agentic-ocr-guide-image-<버전>.tar : 컨테이너 이미지 (Node.js 런타임 + 사이트)
   - run.sh                              : 설치/업데이트 스크립트
   - INSTALL.txt                         : 이 문서
+  - k8s/                                : Kubernetes 배포 파일 (k8s/README.md 참고)
+
+아래는 podman 으로 서버 한 대에 설치하는 방법입니다.
 
 1. 설치
    tar -xf agentic-ocr-guide-deploy-<버전>.tar

@@ -23,6 +23,7 @@ New-Item -ItemType Directory -Force $out | Out-Null
 podman save -o (Join-Path $out "agentic-ocr-guide-image-$version.tar") $image
 if ($LASTEXITCODE -ne 0) { throw "podman save failed" }
 Copy-Item deploy\run.sh, deploy\INSTALL.txt $out
+Copy-Item -Recurse deploy\k8s $out
 
 Write-Host "[3/3] Create bundle"
 tar -C dist -cf "$out.tar" $name

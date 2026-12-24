@@ -22,13 +22,18 @@ const CATEGORIES = ['user', 'dev'];
 const MAX_ATTACHMENTS = 20; // 가이드 버전 하나에 붙일 수 있는 붙임 파일 수
 
 let ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
-if (!ADMIN_PASSWORD) {
-  ADMIN_PASSWORD = crypto.randomBytes(9).toString('base64url');
-  console.log('[경고] ADMIN_PASSWORD 환경변수가 없어 임시 관리자 비밀번호를 생성했습니다: ' + ADMIN_PASSWORD);
-}
 
 // ---------------------------------------------------------------- 저장소
-fs.mkdirSync(FILE_DIR, { recursive: true });
+try {
+  fs.mkdirSync(FILE_DIR, { recursive: true });
+  const probe = path.join(DATA_DIR, `.write-test-${process.pid}`);
+  fs.writeFileSync(probe, '');
+  fs.rmSync(probe, { force: true });
+} catch (err) {
+  console.error(`[오류] 데이터 폴더에 쓸 수 없습니다: ${DATA_DIR} (${err.code || err.message})`);
+  console.error('       NFS/볼륨의 소유자·권한이 실행 사용자(컨테이너 기본 UID 1000)와 맞는지 확인하세요.');
+  process.exit(1);
+}
 
 let db = { guides: [], links: [], notices: [], files: {} };
 if (fs.existsSync(DB_PATH)) {
@@ -37,10 +42,38 @@ if (fs.existsSync(DB_PATH)) {
 // 붙임 파일 기능이 없던 때 저장된 버전 보정
 for (const g of db.guides) for (const v of g.versions) v.attachments = v.attachments || [];
 
+let savedDb = JSON.stringify(db); // 디스크에 마지막으로 저장된 상태
+let trash = []; // 저장에 성공한 뒤 지울 파일 id
+
+// 저장에 실패하면 메모리도 마지막 저장 상태로 되돌린다 (화면과 디스크가 어긋나지 않도록).
+// 이때 db 객체가 통째로 바뀌므로, 핸들러는 요청 본문을 다 읽은(await) 뒤에 db 를 조회해야 한다.
 function saveDb() {
+  const text = JSON.stringify(db, null, 2);
   const tmp = DB_PATH + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(db, null, 2));
-  fs.renameSync(tmp, DB_PATH);
+  try {
+    const fd = fs.openSync(tmp, 'w');
+    try {
+      fs.writeFileSync(fd, text);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, DB_PATH);
+  } catch (err) {
+    db = JSON.parse(savedDb);
+    trash = [];
+    throw storageError(err);
+  }
+  savedDb = text;
+  for (const id of trash.splice(0)) removeQuietly(path.join(FILE_DIR, id));
+}
+
+function removeQuietly(file) {
+  try {
+    fs.rmSync(file, { force: true });
+  } catch (err) {
+    console.error('[경고] 파일을 지우지 못했습니다:', file, err.code || err.message);
+  }
 }
 
 const newId = () => crypto.randomBytes(8).toString('hex');
@@ -58,7 +91,7 @@ const versionFileIds = (v) => (v.fileId ? [v.fileId, ...v.attachments] : [...v.a
 
 function removeFile(id) {
   delete db.files[id];
-  fs.rmSync(path.join(FILE_DIR, id), { force: true });
+  trash.push(id); // 실제 삭제는 saveDb 성공 후
 }
 
 // 어디에도 연결되지 않은 채 하루 이상 지난 업로드 파일 정리
@@ -72,9 +105,11 @@ function cleanupOrphans() {
       changed = true;
     }
   }
-  if (changed) saveDb();
+  if (!changed) return;
+  try {
+    saveDb();
+  } catch {} // 원인은 storageError 가 기록한다. 다음 주기에 다시 시도
 }
-cleanupOrphans();
 setInterval(cleanupOrphans, 6 * 60 * 60 * 1000).unref();
 
 // ---------------------------------------------------------------- 유틸
@@ -84,8 +119,16 @@ class HttpError extends Error {
     this.status = status;
   }
 }
+// 저장소(NFS 등) 오류: 원인은 로그에 남기고 사용자에게는 다시 시도하도록 안내
+function storageError(err) {
+  console.error('[오류] 저장소 접근 실패:', err);
+  if (err.code === 'ENOSPC' || err.code === 'EDQUOT') return new HttpError(507, '저장 공간이 부족해 저장하지 못했습니다. 운영 담당자에게 문의하세요.');
+  return new HttpError(503, '저장소에 접근하지 못했습니다. 잠시 후 다시 시도하세요.');
+}
 const bad = (msg) => new HttpError(400, msg);
 const notFound = (msg = '찾을 수 없습니다.') => new HttpError(404, msg);
+
+cleanupOrphans();
 
 function sendJson(res, status, body) {
   const buf = Buffer.from(JSON.stringify(body));
@@ -176,10 +219,53 @@ function isAdmin(req) {
   return true;
 }
 
+// 관리자 비밀번호: 기본은 ADMIN_PASSWORD 환경변수. 화면에서 바꾸면 해시를 db.auth 에 저장하고 그쪽을 쓴다.
+// 환경변수(Secret) 값을 새로 바꿔 재시작하면 환경변수가 다시 우선한다 = 비밀번호를 잊었을 때의 복구 방법.
+const MIN_PASSWORD = 8;
+const hashPassword = (pw, salt) => crypto.scryptSync(String(pw), salt, 32).toString('hex');
+const sameHash = (a, b) => crypto.timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'));
+
+function initPassword() {
+  if (db.auth && ADMIN_PASSWORD && !sameHash(hashPassword(ADMIN_PASSWORD, db.auth.salt), db.auth.envHash)) {
+    delete db.auth;
+    try {
+      saveDb();
+      console.log('[안내] ADMIN_PASSWORD 가 바뀌어, 화면에서 변경했던 비밀번호 대신 새 값을 사용합니다.');
+    } catch {
+      process.exit(1); // 원인은 storageError 가 기록한다
+    }
+  }
+  if (!db.auth && !ADMIN_PASSWORD) {
+    ADMIN_PASSWORD = crypto.randomBytes(9).toString('base64url');
+    console.log('[경고] ADMIN_PASSWORD 환경변수가 없어 임시 관리자 비밀번호를 생성했습니다: ' + ADMIN_PASSWORD);
+  }
+}
+
 function passwordMatches(input) {
+  if (db.auth) return sameHash(hashPassword(input, db.auth.salt), db.auth.hash);
   const a = crypto.createHash('sha256').update(String(input)).digest();
   const b = crypto.createHash('sha256').update(ADMIN_PASSWORD).digest();
   return crypto.timingSafeEqual(a, b);
+}
+
+// 무차별 대입 방지: 같은 접속지에서 연속 10회 틀리면 5분간 막는다
+const MAX_FAILS = 10;
+const LOCK_MS = 5 * 60 * 1000;
+const loginFails = new Map(); // 접속지 -> { count, until }
+
+async function checkPassword(req, input) {
+  const from = req.headers['x-real-ip'] || req.socket.remoteAddress; // X-Real-IP 는 ingress-nginx 가 넣는다
+  const now = Date.now();
+  for (const [k, f] of loginFails) if (f.until < now) loginFails.delete(k);
+  const f = loginFails.get(from) || { count: 0, until: 0 };
+  if (f.count >= MAX_FAILS) throw new HttpError(429, `비밀번호를 여러 번 틀려 잠시 막혔습니다. ${Math.ceil((f.until - now) / 60000)}분 뒤에 다시 시도하세요.`);
+  if (passwordMatches(input)) {
+    loginFails.delete(from);
+    return;
+  }
+  loginFails.set(from, { count: f.count + 1, until: now + LOCK_MS });
+  await new Promise((r) => setTimeout(r, 800));
+  throw new HttpError(403, '비밀번호가 올바르지 않습니다.');
 }
 
 // ---------------------------------------------------------------- 조회용 변환
@@ -217,7 +303,7 @@ function viewGuide(g, admin) {
     updatedAt: g.updatedAt,
     current: cur ? viewVersion(cur) : null,
   };
-  if (admin) out.versionCount = g.versions.length;
+  if (admin) Object.assign(out, { versionCount: g.versions.length, hidden: !!g.hidden });
   return out;
 }
 
@@ -245,7 +331,7 @@ function viewNotice(n) {
 function isPublicFile(id) {
   for (const g of db.guides) {
     const cur = currentVersion(g);
-    if (cur && versionFileIds(cur).includes(id)) return true;
+    if (cur && !g.hidden && versionFileIds(cur).includes(id)) return true;
   }
   return db.notices.some((n) => noticeStatus(n) === 'active' && n.attachments.includes(id));
 }
@@ -290,11 +376,11 @@ async function receiveUpload(req, res, query) {
   try {
     await pipeline(req, meter, fs.createWriteStream(dest));
   } catch (err) {
-    fs.rmSync(dest, { force: true });
-    throw err;
+    removeQuietly(dest);
+    throw err.syscall && err.code !== 'ECONNRESET' ? storageError(err) : err;
   }
   if (size === 0) {
-    fs.rmSync(dest, { force: true });
+    removeQuietly(dest);
     throw bad('빈 파일은 업로드할 수 없습니다.');
   }
   const ext = path.extname(name).toLowerCase();
@@ -305,27 +391,88 @@ async function receiveUpload(req, res, query) {
     sha256: hash.digest('hex'),
     createdAt: nowIso(),
   };
-  saveDb();
+  try {
+    saveDb();
+  } catch (err) {
+    removeQuietly(dest);
+    throw err;
+  }
   sendJson(res, 201, viewFile(id));
 }
 
-function sendFile(req, res, id, query) {
+// Range 헤더 해석. 구간 하나만 지원하고, 그 외 형식은 무시(전체 전송)한다.
+// 반환: null = 전체 전송, false = 범위를 벗어남(416)
+function parseRange(header, size) {
+  const m = /^bytes=(\d*)-(\d*)$/.exec(header || '');
+  if (!m || (!m[1] && !m[2])) return null;
+  let start;
+  let end;
+  if (!m[1]) {
+    if (Number(m[2]) === 0) return false;
+    start = Math.max(0, size - Number(m[2]));
+    end = size - 1;
+  } else {
+    start = Number(m[1]);
+    end = m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+    if (m[2] && Number(m[2]) < start) return null;
+  }
+  return start < size ? { start, end } : false;
+}
+
+async function sendFile(req, res, id, query) {
   const f = db.files[id];
   if (!f || !/^[0-9a-f]{16}$/.test(id)) throw notFound('파일을 찾을 수 없습니다.');
   if (!isAdmin(req) && !isPublicFile(id)) throw notFound('파일을 찾을 수 없습니다.');
   const full = path.join(FILE_DIR, id);
-  if (!fs.existsSync(full)) throw notFound('파일을 찾을 수 없습니다.');
   const inline = f.mime !== 'application/octet-stream' && query.get('download') !== '1';
   const fallback = f.name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
-  res.writeHead(200, {
+  const etag = `"${f.sha256.slice(0, 32)}"`;
+  const headers = {
     'Content-Type': f.mime,
-    'Content-Length': f.size,
     'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(f.name)}`,
     'Cache-Control': 'private, no-cache',
-    ETag: `"${f.sha256.slice(0, 32)}"`,
-  });
-  if (req.method === 'HEAD') return res.end();
-  fs.createReadStream(full).pipe(res);
+    'Accept-Ranges': 'bytes',
+    ETag: etag,
+  };
+  // 이미 받은 파일이면 본문을 다시 보내지 않는다
+  const known = (req.headers['if-none-match'] || '').split(',').map((x) => x.trim().replace(/^W\//, ''));
+  if (known.includes(etag)) {
+    res.writeHead(304, headers);
+    return res.end();
+  }
+
+  let file;
+  let size;
+  try {
+    file = await fs.promises.open(full, 'r');
+    size = (await file.stat()).size;
+  } catch (err) {
+    if (file) await file.close().catch(() => {});
+    if (err.code === 'ENOENT') throw notFound('파일을 찾을 수 없습니다.');
+    throw storageError(err);
+  }
+  const ifRange = req.headers['if-range'];
+  const range = !ifRange || ifRange === etag ? parseRange(req.headers.range, size) : null;
+  if (range === false) {
+    await file.close();
+    res.writeHead(416, { 'Content-Range': `bytes */${size}` });
+    return res.end();
+  }
+  const { start, end } = range || { start: 0, end: size - 1 };
+  headers['Content-Length'] = end - start + 1;
+  if (range) headers['Content-Range'] = `bytes ${start}-${end}/${size}`;
+  res.writeHead(range ? 206 : 200, headers);
+  if (req.method === 'HEAD' || size === 0) {
+    await file.close();
+    return res.end();
+  }
+  try {
+    // pipeline 은 읽기 오류·중간에 끊긴 접속 모두에서 파일을 닫아 준다
+    await pipeline(file.createReadStream({ start, end }), res);
+  } catch (err) {
+    if (err.code !== 'ERR_STREAM_PREMATURE_CLOSE' && err.code !== 'ECONNRESET' && err.code !== 'EPIPE') console.error('[오류] 파일 전송 실패:', id, err);
+    res.destroy();
+  }
 }
 
 const STATIC_MIME = {
@@ -338,8 +485,16 @@ const STATIC_MIME = {
   '.json': 'application/json; charset=utf-8',
 };
 
+function decodePath(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    throw bad('주소 형식이 올바르지 않습니다.');
+  }
+}
+
 function sendStatic(req, res, pathname) {
-  const rel = pathname === '/' ? 'index.html' : decodeURIComponent(pathname).replace(/^\/+/, '');
+  const rel = pathname === '/' ? 'index.html' : decodePath(pathname).replace(/^\/+/, '');
   const full = path.resolve(PUBLIC_DIR, rel);
   if (full !== PUBLIC_DIR && !full.startsWith(PUBLIC_DIR + path.sep)) throw notFound();
   if (!fs.existsSync(full) || !fs.statSync(full).isFile()) throw notFound();
@@ -365,7 +520,7 @@ route('GET', '/api/bootstrap', (req, res) => {
   const admin = isAdmin(req);
   sendJson(res, 200, {
     admin,
-    guides: db.guides.filter((g) => admin || currentVersion(g)).map((g) => viewGuide(g, admin)),
+    guides: db.guides.filter((g) => admin || (currentVersion(g) && !g.hidden)).map((g) => viewGuide(g, admin)),
     links: db.links,
     notices: db.notices
       .filter((n) => admin || noticeStatus(n) === 'active')
@@ -383,13 +538,12 @@ route(
   '/api/admin/login',
   async (req, res) => {
     const body = await readJson(req);
-    if (!passwordMatches(body.password || '')) {
-      await new Promise((r) => setTimeout(r, 800)); // 무차별 대입 지연
-      throw new HttpError(401, '비밀번호가 올바르지 않습니다.');
-    }
+    await checkPassword(req, body.password || '');
     const token = crypto.randomBytes(32).toString('hex');
+    // TLS 를 앞단(Ingress)에서 끝낸 경우에도 HTTPS 접속이면 쿠키를 HTTPS 로만 보내게 한다
+    const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
     sessions.set(token, Date.now() + SESSION_TTL_MS);
-    res.setHeader('Set-Cookie', `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_TTL_MS / 1000}`);
+    res.setHeader('Set-Cookie', `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_TTL_MS / 1000}${secure}`);
     sendJson(res, 200, { ok: true });
   },
   { open: true }
@@ -406,6 +560,34 @@ route(
   { open: true }
 );
 
+// 비밀번호 변경: 지금 쓰는 로그인만 남기고 다른 로그인은 모두 해제한다
+route('PUT', '/api/admin/password', async (req, res) => {
+  const body = await readJson(req);
+  const next = typeof body.next === 'string' ? body.next : '';
+  if (next.length < MIN_PASSWORD || next.length > 200) throw bad(`새 비밀번호는 ${MIN_PASSWORD}자 이상이어야 합니다.`);
+  await checkPassword(req, body.current || '');
+  const salt = crypto.randomBytes(16).toString('hex');
+  // envHash: 이후 환경변수 값이 바뀌었는지 알아보기 위한 값
+  db.auth = { salt, hash: hashPassword(next, salt), envHash: hashPassword(ADMIN_PASSWORD, salt), changedAt: nowIso() };
+  saveDb();
+  const mine = getCookie(req, COOKIE);
+  for (const token of sessions.keys()) if (token !== mine) sessions.delete(token);
+  sendJson(res, 200, { ok: true });
+});
+
+// 표시 순서 변경: 전체 id 를 원하는 순서로 보낸다
+route('PUT', '/api/admin/order', async (req, res) => {
+  const body = await readJson(req);
+  if (body.kind !== 'guides' && body.kind !== 'links') throw bad('순서를 바꿀 수 없는 항목입니다.');
+  const list = db[body.kind];
+  const ids = Array.isArray(body.ids) ? body.ids : [];
+  const sorted = ids.map((id) => list.find((x) => x.id === id));
+  if (ids.length !== list.length || new Set(ids).size !== ids.length || sorted.includes(undefined)) throw new HttpError(409, '그 사이 목록이 바뀌었습니다. 새로고침한 뒤 다시 시도하세요.');
+  db[body.kind] = sorted;
+  saveDb();
+  sendJson(res, 200, { ok: true });
+});
+
 // --- 업로드 (본문 = 파일 원본 바이트, 파일명은 ?name=)
 route('POST', '/api/admin/uploads', (req, res, _p, query) => receiveUpload(req, res, query));
 
@@ -417,6 +599,7 @@ function guideFields(body) {
     title: str(body.title, '제목', { max: 100, required: true }),
     category,
     description: str(body.description, '설명', { max: 500 }),
+    hidden: body.hidden === true, // 비공개: 관리자에게만 보인다
   };
 }
 
@@ -436,8 +619,9 @@ route('POST', '/api/admin/guides', async (req, res) => {
 });
 
 route('PUT', '/api/admin/guides/:id', async (req, res, p) => {
+  const body = await readJson(req);
   const g = findGuide(p.id);
-  Object.assign(g, guideFields(await readJson(req)));
+  Object.assign(g, guideFields(body));
   saveDb();
   sendJson(res, 200, viewGuide(g, true));
 });
@@ -461,8 +645,8 @@ route('GET', '/api/admin/guides/:id/versions', (_req, res, p) => {
 
 // 새 버전 게시: 게시 즉시 현재 버전이 되고 이전 버전은 일반 화면에서 사라진다
 route('POST', '/api/admin/guides/:id/versions', async (req, res, p) => {
-  const g = findGuide(p.id);
   const body = await readJson(req);
+  const g = findGuide(p.id);
   const version = str(body.version, '버전', { max: 30, required: true });
   if (g.versions.some((v) => v.version.toLowerCase() === version.toLowerCase())) {
     throw new HttpError(409, `이미 등록된 버전입니다: ${version}`);
@@ -494,13 +678,13 @@ route('POST', '/api/admin/guides/:id/versions', async (req, res, p) => {
   sendJson(res, 201, { guide: viewGuide(g, true), version: viewVersion(v), previous: prev ? prev.version : null });
 });
 
-// 버전 수정: 버전명·변경 내용·작성자·붙임 파일(추가/제거), 링크형이면 주소.
-// 본문 파일 자체는 바꿀 수 없다 (내용이 바뀌면 새 버전으로 올린다).
+// 버전 수정: 버전명·변경 내용·작성자·붙임 파일·본문(파일 교체, 파일 <-> 링크 전환).
+// 본문 파일을 바꾸지 않으려면 fileId 를 보내지 않는다. 교체된 이전 파일은 삭제된다.
 route('PUT', '/api/admin/guides/:id/versions/:vid', async (req, res, p) => {
+  const body = await readJson(req);
   const g = findGuide(p.id);
   const v = g.versions.find((x) => x.id === p.vid);
   if (!v) throw notFound('버전을 찾을 수 없습니다.');
-  const body = await readJson(req);
   const version = str(body.version, '버전', { max: 30, required: true });
   if (g.versions.some((x) => x !== v && x.version.toLowerCase() === version.toLowerCase())) {
     throw new HttpError(409, `이미 등록된 버전입니다: ${version}`);
@@ -508,9 +692,19 @@ route('PUT', '/api/admin/guides/:id/versions/:vid', async (req, res, p) => {
   const attachments = attachmentIds(body.attachments, v.attachments, MAX_ATTACHMENTS);
   const note = str(body.note, '변경 내용', { max: 1000 });
   const author = str(body.author, '작성자', { max: 50 });
-  const url = v.type === 'url' ? httpUrl(body.url, '링크 주소') : null;
-  const removed = v.attachments.filter((id) => !attachments.includes(id));
-  Object.assign(v, { version, note, author, url, attachments });
+  const type = body.type === 'url' || body.type === 'file' ? body.type : v.type;
+  const url = type === 'url' ? httpUrl(body.url, '링크 주소') : null;
+  let fileId = type === 'file' ? v.fileId : null;
+  if (type === 'file' && body.fileId && body.fileId !== v.fileId) {
+    if (typeof body.fileId !== 'string' || !db.files[body.fileId]) throw bad('업로드된 파일을 찾을 수 없습니다.');
+    if (referencedFileIds().has(body.fileId) || attachments.includes(body.fileId)) throw bad('이미 사용 중인 파일입니다.');
+    fileId = body.fileId;
+  }
+  if (type === 'file' && !fileId) throw bad('본문 파일을 선택하세요.');
+  const before = versionFileIds(v);
+  if (type !== v.type || fileId !== v.fileId || url !== v.url) g.history.push({ at: nowIso(), action: 'replace', version, from: null, author });
+  Object.assign(v, { version, note, author, type, fileId, url, attachments });
+  const removed = before.filter((id) => !versionFileIds(v).includes(id));
   removed.forEach(removeFile);
   if (v.id === g.currentVersionId) g.updatedAt = nowIso();
   saveDb();
@@ -538,8 +732,9 @@ route('DELETE', '/api/admin/guides/:id/versions/:vid', (_req, res, p) => {
 
 // 원복: 과거 버전을 다시 현재 버전으로 지정
 route('POST', '/api/admin/guides/:id/rollback', async (req, res, p) => {
-  const g = findGuide(p.id);
   const body = await readJson(req);
+  const author = str(body.author, '작업자', { max: 50 });
+  const g = findGuide(p.id);
   const target = g.versions.find((v) => v.id === body.versionId);
   if (!target) throw notFound('버전을 찾을 수 없습니다.');
   if (target.id === g.currentVersionId) throw bad('이미 현재 버전입니다.');
@@ -551,15 +746,14 @@ route('POST', '/api/admin/guides/:id/rollback', async (req, res, p) => {
     action: 'rollback',
     version: target.version,
     from: prev ? prev.version : null,
-    author: str(body.author, '작업자', { max: 50 }),
+    author,
   });
   saveDb();
   sendJson(res, 200, { guide: viewGuide(g, true) });
 });
 
 // --- 관련 사이트 링크
-async function linkFields(req) {
-  const body = await readJson(req);
+function linkFields(body) {
   return {
     title: str(body.title, '사이트 이름', { max: 100, required: true }),
     url: httpUrl(body.url, '주소'),
@@ -568,16 +762,17 @@ async function linkFields(req) {
 }
 
 route('POST', '/api/admin/links', async (req, res) => {
-  const link = { id: newId(), ...(await linkFields(req)) };
+  const link = { id: newId(), ...linkFields(await readJson(req)) };
   db.links.push(link);
   saveDb();
   sendJson(res, 201, link);
 });
 
 route('PUT', '/api/admin/links/:id', async (req, res, p) => {
+  const body = await readJson(req);
   const link = db.links.find((x) => x.id === p.id);
   if (!link) throw notFound();
-  Object.assign(link, await linkFields(req));
+  Object.assign(link, linkFields(body));
   saveDb();
   sendJson(res, 200, link);
 });
@@ -589,8 +784,7 @@ route('DELETE', '/api/admin/links/:id', (_req, res, p) => {
 });
 
 // --- 공지
-async function noticeFields(req, existing) {
-  const body = await readJson(req);
+function noticeFields(body, existing) {
   const startAt = isoOrNull(body.startAt, '게시 시작일');
   const endAt = isoOrNull(body.endAt, '게시 종료일');
   if (startAt && endAt && startAt > endAt) throw bad('게시 종료일이 시작일보다 빠릅니다.');
@@ -606,17 +800,18 @@ async function noticeFields(req, existing) {
 }
 
 route('POST', '/api/admin/notices', async (req, res) => {
-  const n = { id: newId(), ...(await noticeFields(req, null)), createdAt: nowIso(), updatedAt: nowIso() };
+  const n = { id: newId(), ...noticeFields(await readJson(req), null), createdAt: nowIso(), updatedAt: nowIso() };
   db.notices.push(n);
   saveDb();
   sendJson(res, 201, viewNotice(n));
 });
 
 route('PUT', '/api/admin/notices/:id', async (req, res, p) => {
+  const body = await readJson(req);
   const n = db.notices.find((x) => x.id === p.id);
   if (!n) throw notFound();
   const before = n.attachments;
-  Object.assign(n, await noticeFields(req, n), { updatedAt: nowIso() });
+  Object.assign(n, noticeFields(body, n), { updatedAt: nowIso() });
   for (const id of before) if (!n.attachments.includes(id)) removeFile(id);
   saveDb();
   sendJson(res, 200, viewNotice(n));
@@ -641,7 +836,12 @@ const SECURITY_HEADERS = {
 
 async function handle(req, res) {
   for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.setHeader(k, v);
-  const url = new URL(req.url, 'http://localhost');
+  let url;
+  try {
+    url = new URL(req.url, 'http://localhost');
+  } catch {
+    throw bad('주소 형식이 올바르지 않습니다.');
+  }
   const method = req.method === 'HEAD' ? 'GET' : req.method;
   for (const r of routes) {
     if (r.method !== method) continue;
@@ -649,7 +849,7 @@ async function handle(req, res) {
     if (!m) continue;
     if (r.admin && !isAdmin(req)) throw new HttpError(401, '관리자 로그인이 필요합니다.');
     const params = {};
-    r.keys.forEach((k, i) => (params[k] = decodeURIComponent(m[i + 1])));
+    r.keys.forEach((k, i) => (params[k] = decodePath(m[i + 1])));
     return r.handler(req, res, params, url.searchParams);
   }
   if (url.pathname.startsWith('/api/')) throw notFound();
@@ -668,6 +868,10 @@ const server = http.createServer((req, res) => {
   });
 });
 
+// 느린 망에서 큰 파일을 올릴 때 Node 기본값(5분)에 끊기지 않도록
+server.requestTimeout = 30 * 60 * 1000;
+
+initPassword();
 server.listen(PORT, () => {
   console.log(`Agentic OCR 가이드 센터 실행 중: http://0.0.0.0:${PORT}  (데이터: ${DATA_DIR})`);
 });

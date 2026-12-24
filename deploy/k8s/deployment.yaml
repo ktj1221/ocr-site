@@ -1,0 +1,71 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agentic-ocr-guide
+  labels:
+    app: agentic-ocr-guide
+spec:
+  # 반드시 1개. 데이터를 메모리에 두고 db.json 을 통째로 저장하므로 2개가 동시에 뜨면 서로 덮어쓴다.
+  replicas: 1
+  strategy:
+    type: Recreate # 업데이트 때도 두 Pod 가 겹치지 않게 한다 (잠시 접속이 끊긴다)
+  selector:
+    matchLabels:
+      app: agentic-ocr-guide
+  template:
+    metadata:
+      labels:
+        app: agentic-ocr-guide
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000 # NFS 폴더의 소유자와 같아야 한다
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      # imagePullSecrets: # 레지스트리 인증이 필요하면 사용
+      #   - name: registry-credential
+      containers:
+        - name: web
+          image: agentic-ocr-guide # kustomization.yaml 의 images 에서 바뀐다
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: MAX_UPLOAD_MB
+              value: "200" # 바꾸면 ingress.yaml 의 proxy-body-size 도 함께 조정
+            - name: ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: agentic-ocr-guide-admin
+                  key: password
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe: # NFS 가 잠깐 느려진 정도로는 재시작하지 않게 여유를 둔다
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { memory: 512Mi }
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: agentic-ocr-guide-data

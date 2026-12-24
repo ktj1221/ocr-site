@@ -1,0 +1,27 @@
+# ingress-nginx 기준. 다른 컨트롤러를 쓰면 annotations 를 해당 방식으로 바꾼다.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: agentic-ocr-guide
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: 210m # MAX_UPLOAD_MB(200) 보다 조금 크게
+    nginx.ingress.kubernetes.io/proxy-request-buffering: "off" # 업로드를 디스크에 쌓지 않고 바로 전달
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "600"
+spec:
+  ingressClassName: nginx # [확인]
+  tls:
+    - hosts: [ocr-guide.example.internal] # [변경]
+      secretName: agentic-ocr-guide-tls
+  rules:
+    # 하위 경로(/ocr-guide 등)로는 동작하지 않으므로 전용 호스트를 쓴다
+    - host: ocr-guide.example.internal # [변경]
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: agentic-ocr-guide
+                port:
+                  name: http

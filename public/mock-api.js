@@ -91,7 +91,7 @@
   const viewGuide = (g, admin) => {
     const cur = currentVersion(g);
     const out = { id: g.id, title: g.title, category: g.category, description: g.description, updatedAt: g.updatedAt, current: cur ? viewVersion(cur) : null };
-    if (admin) out.versionCount = g.versions.length;
+    if (admin) Object.assign(out, { versionCount: g.versions.length, hidden: !!g.hidden });
     return out;
   };
   const noticeStatus = (n) => {
@@ -124,6 +124,7 @@
     title: text(b.title, '제목', 100, true),
     category: b.category === 'dev' ? 'dev' : 'user',
     description: text(b.description, '설명', 500),
+    hidden: b.hidden === true,
   });
   const linkFields = (b) => ({ title: text(b.title, '사이트 이름', 100, true), url: httpUrl(b.url, '주소'), description: text(b.description, '설명', 300) });
   const noticeFields = (b) => {
@@ -144,7 +145,7 @@
       const admin = isAdmin();
       return {
         admin,
-        guides: db.guides.filter((g) => admin || currentVersion(g)).map((g) => viewGuide(g, admin)),
+        guides: db.guides.filter((g) => admin || (currentVersion(g) && !g.hidden)).map((g) => viewGuide(g, admin)),
         links: db.links,
         notices: db.notices.filter((n) => admin || noticeStatus(n) === 'active').map(viewNotice).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
         maxUploadMb: MAX_UPLOAD_MB,
@@ -162,6 +163,14 @@
     if (!isAdmin()) fail('관리자 로그인이 필요합니다.');
 
     try {
+      if (key === 'PUT /api/admin/password') fail('미리보기 모드에서는 비밀번호를 바꿀 수 없습니다.');
+      if (key === 'PUT /api/admin/order') {
+        const list = db[body.kind];
+        const sorted = body.ids.map((id) => list.find((x) => x.id === id));
+        if (sorted.length !== list.length || sorted.includes(undefined)) fail('그 사이 목록이 바뀌었습니다. 새로고침한 뒤 다시 시도하세요.');
+        db[body.kind] = sorted;
+        return { ok: true };
+      }
       // --- 가이드
       if (key === 'POST /api/admin/guides') {
         const g = { id: newId(), ...guideFields(body), currentVersionId: null, versions: [], history: [], createdAt: nowIso(), updatedAt: nowIso() };
@@ -201,9 +210,16 @@
           const version = text(body.version, '버전', 30, true);
           if (g.versions.some((x) => x !== v && x.version.toLowerCase() === version.toLowerCase())) fail(`이미 등록된 버전입니다: ${version}`);
           const attachments = attachmentIds(body.attachments, 20);
-          const url = v.type === 'url' ? httpUrl(body.url, '링크 주소') : null;
-          const removed = v.attachments.filter((id) => !attachments.includes(id));
-          Object.assign(v, { version, note: text(body.note, '변경 내용', 1000), author: text(body.author, '작성자', 50), url, attachments });
+          const note = text(body.note, '변경 내용', 1000);
+          const author = text(body.author, '작성자', 50);
+          const type = body.type === 'url' || body.type === 'file' ? body.type : v.type;
+          const url = type === 'url' ? httpUrl(body.url, '링크 주소') : null;
+          const fileId = type === 'file' ? body.fileId || v.fileId : null;
+          if (type === 'file' && !db.files[fileId]) fail('본문 파일을 선택하세요.');
+          const before = versionFileIds(v);
+          if (type !== v.type || fileId !== v.fileId || url !== v.url) g.history.push({ at: nowIso(), action: 'replace', version, from: null, author });
+          Object.assign(v, { version, note, author, type, fileId, url, attachments });
+          const removed = before.filter((id) => !versionFileIds(v).includes(id));
           removed.forEach(removeFile);
           if (v.id === g.currentVersionId) g.updatedAt = nowIso();
           return { guide: viewGuide(g, true), version: viewVersion(v) };
@@ -224,10 +240,11 @@
         const g = findGuide(m[1]);
         const target = g.versions.find((v) => v.id === body.versionId) || fail('버전을 찾을 수 없습니다.');
         if (target.id === g.currentVersionId) fail('이미 현재 버전입니다.');
+        const author = text(body.author, '작업자', 50);
         const prev = currentVersion(g);
         g.currentVersionId = target.id;
         g.updatedAt = nowIso();
-        g.history.push({ at: g.updatedAt, action: 'rollback', version: target.version, from: prev ? prev.version : null, author: text(body.author, '작업자', 50) });
+        g.history.push({ at: g.updatedAt, action: 'rollback', version: target.version, from: prev ? prev.version : null, author });
         return { guide: viewGuide(g, true) };
       }
       // --- 관련 사이트

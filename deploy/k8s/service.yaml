@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: agentic-ocr-guide
+spec:
+  selector:
+    app: agentic-ocr-guide
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

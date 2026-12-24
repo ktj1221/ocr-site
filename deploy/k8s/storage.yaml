@@ -1,0 +1,28 @@
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: agentic-ocr-guide-data
+spec:
+  capacity:
+    storage: 20Gi # NFS 에서는 실제 사용량을 제한하지 않는다 (제한은 NFS 서버 쿼터로)
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain # PVC 를 지워도 데이터는 남긴다
+  storageClassName: ""
+  mountOptions:
+    - nfsvers=4.1 # [확인] NFS 서버가 지원하는 버전
+    - hard # soft 는 순간 장애 때 쓰기가 유실될 수 있어 쓰지 않는다
+  nfs:
+    server: nfs.example.internal # [변경] NFS 서버
+    path: /export/agentic-ocr-guide # [변경] 소유자 1000:1000 폴더
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: agentic-ocr-guide-data
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: ""
+  volumeName: agentic-ocr-guide-data
+  resources:
+    requests:
+      storage: 20Gi

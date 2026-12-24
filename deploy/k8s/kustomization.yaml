@@ -1,0 +1,14 @@
+# kubectl apply -k deploy/k8s   (순서와 준비 사항은 같은 폴더의 README.md)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: agentic-ocr-guide
+resources:
+  - namespace.yaml
+  - storage.yaml
+  - deployment.yaml
+  - service.yaml
+  - ingress.yaml
+images:
+  - name: agentic-ocr-guide
+    newName: registry.example.internal/agentic-ocr-guide # [변경] 내부 레지스트리 주소
+    newTag: 1.2.0

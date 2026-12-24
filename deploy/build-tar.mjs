@@ -190,6 +190,8 @@ writeTarFile(bundleTar, [
   { name: `${BUNDLE}/agentic-ocr-guide-image-${VERSION}.tar`, mode: 0o644, data: imageBuf },
   { name: `${BUNDLE}/run.sh`, mode: 0o755, data: lf('deploy/run.sh') },
   { name: `${BUNDLE}/INSTALL.txt`, mode: 0o644, data: lf('deploy/INSTALL.txt') },
+  { name: `${BUNDLE}/k8s/`, mode: 0o755, dir: true },
+  ...fs.readdirSync(path.join(ROOT, 'deploy/k8s')).map((f) => ({ name: `${BUNDLE}/k8s/${f}`, mode: 0o644, data: lf('deploy/k8s/' + f) })),
 ]);
 
 const size = (fs.statSync(bundleTar).size / 1024 / 1024).toFixed(1);
