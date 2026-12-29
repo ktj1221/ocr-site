@@ -1,9 +1,10 @@
 'use strict';
-/* Agentic OCR 가이드 센터 - 화면 로직 (빌드 과정 없이 그대로 동작) */
+/* Agentic OCR Enterprise 가이드 센터 - 화면 로직 (빌드 과정 없이 그대로 동작) */
 
-const state = { app: null, admin: false, previewing: false, guides: [], links: [], sheets: [], notices: [], maxUploadMb: 200 };
+const state = { app: null, admin: false, previewing: false, guides: [], links: [], sheets: [], notices: [], contacts: { rev: 1, items: [] }, maxUploadMb: 200 };
 const CATEGORY = { user: '사용자 가이드', dev: '개발자 가이드' };
 const TABS = [
+  ['home', '홈'],
   ['user', '사용자 가이드'],
   ['dev', '개발자 가이드'],
   ['notices', '공지사항'],
@@ -209,7 +210,8 @@ function decodeText(buf) {
   }
 }
 
-const fileUrl = (f, download) => (MOCK ? MOCK.fileUrl(f) : `/files/${f.id}${download ? '?download=1' : ''}`);
+// 주소 끝의 파일명은 브라우저 PDF 화면의 제목으로 쓰인다
+const fileUrl = (f, download) => (MOCK ? MOCK.fileUrl(f) : `/files/${f.id}/${encodeURIComponent(f.name)}${download ? '?download=1' : ''}`);
 // 미리보기 모드의 blob 주소는 서버처럼 다운로드를 강제할 수 없어 download 속성으로 파일명을 지정한다
 const dlName = (f) => (MOCK ? f.name : null);
 // 본문+붙임이 2개 이상일 때만 ZIP 으로 묶어 받는다 (미리보기 모드는 서버가 없어 지원하지 않는다)
@@ -375,6 +377,33 @@ function drawAppInfo() {
   document.getElementById('appInfo').replaceChildren(...parts.filter(Boolean));
 }
 
+// 화면 맨 아래: 담당자
+const telHref = (phone) => {
+  const m = /^[\s]*(\+?[\d\s().-]*\d)/.exec(phone);
+  const digits = m ? m[1].replace(/[^\d+]/g, '') : '';
+  return digits.length >= 7 ? 'tel:' + digits : null; // 내선번호만 있으면 걸 수 있는 주소가 아니다
+};
+function drawContacts() {
+  const { items } = state.contacts;
+  const edit = state.admin && h('button', { class: 'btn small', type: 'button', onclick: contactForm }, items.length ? '담당자 수정' : '+ 담당자 등록');
+  document.getElementById('contacts').replaceChildren(
+    ...(items.length || edit
+      ? [
+          h('div', { class: 'contacts-head' }, h('h2', {}, '담당자'), edit),
+          items.length > 0 &&
+            h(
+              'ul',
+              { class: 'contacts' },
+              items.map((c) => {
+                const tel = telHref(c.phone);
+                return h('li', {}, h('span', { class: 'contact-team' }, c.team), h('b', {}, c.name), tel ? h('a', { href: tel }, c.phone) : h('span', {}, c.phone));
+              })
+            ),
+        ].filter(Boolean)
+      : [])
+  );
+}
+
 async function load() {
   loadSeq++;
   Object.assign(state, await fetchState());
@@ -402,6 +431,7 @@ async function refresh(minAge) {
   const before = { key: screenKey(), admin: state.admin || state.previewing, guide: openGuide() };
   Object.assign(state, data);
   drawAppInfo();
+  drawContacts();
   if (!state.previewing) sessionStorage.removeItem(VIEW_KEY);
   if (screenKey() !== before.key || before.admin !== (state.admin || state.previewing)) {
     const el = document.activeElement;
@@ -428,7 +458,7 @@ async function viewAsUser(on) {
     else sessionStorage.removeItem(VIEW_KEY);
     if (on && currentRoute().name === 'admin') {
       adminHash = location.hash;
-      history.replaceState(null, '', '#/user');
+      history.replaceState(null, '', '#/home');
     } else if (on) adminHash = '';
     else if (adminHash) history.replaceState(null, '', adminHash);
     await load();
@@ -443,12 +473,13 @@ async function viewAsUser(on) {
 // ------------------------------------------------------------ 라우팅/렌더
 function currentRoute() {
   const parts = location.hash.replace(/^#\/?/, '').split('/');
-  return { name: parts[0] || 'user', id: parts[1] };
+  return { name: parts[0] || 'home', id: parts[1] };
 }
 
 // keepScroll: 저장·삭제 뒤 다시 그릴 때는 보던 위치를 유지하고, 화면을 옮길 때만 맨 위로 간다
 function render(keepScroll) {
   drawAppInfo();
+  drawContacts();
   const scroll = keepScroll ? window.scrollY : 0;
   const r = currentRoute();
   const guide = r.name === 'guide' ? state.guides.find((g) => g.id === r.id) : null;
@@ -474,16 +505,40 @@ function render(keepScroll) {
   else if (r.name === 'links') content = linksPage();
   else if (r.name === 'settings') content = settingsPage(r.id);
   else if (r.name === 'admin') content = state.admin ? adminPage(r.id) : emptyBox('관리자 전용 화면입니다.', '오른쪽 위 「관리자」로 로그인하세요.');
-  else content = guideList(r.name === 'dev' ? 'dev' : 'user');
+  else if (r.name === 'user' || r.name === 'dev') content = guideList(r.name);
+  else content = homePage();
   view.classList.toggle('wide-view', r.name === 'settings'); // 열이 많은 표는 화면을 넓게 쓴다
   view.replaceChildren(content);
   window.scrollTo(0, scroll);
+  if (guide && !keepScroll) countView(guide);
+  if (r.name === 'notices' && r.id && !keepScroll) {
+    const target = document.querySelector(`[data-notice="${CSS.escape(r.id)}"]`);
+    if (target) target.scrollIntoView();
+  }
 
   const tabs = document.getElementById('tabs');
   const active = tabs.querySelector('.active');
   if (active) tabs.scrollLeft = active.offsetLeft - tabs.offsetLeft - (tabs.clientWidth - active.offsetWidth) / 2;
+  tabsHint();
   const tabName = menu.find(([key]) => key === activeTab);
   document.title = [guide ? guide.title : tabName && tabName[1], SITE_TITLE].filter(Boolean).join(' · ');
+}
+
+// 메뉴가 화면보다 길면 가려진 쪽 끝을 흐리게 해 옆으로 더 있음을 알린다
+function tabsHint() {
+  const tabs = document.getElementById('tabs');
+  tabs.classList.toggle('more-left', tabs.scrollLeft > 4);
+  tabs.classList.toggle('more-right', tabs.scrollLeft + tabs.clientWidth < tabs.scrollWidth - 4);
+}
+
+// 이용 현황: 같은 브라우저 탭에서 같은 버전은 하루 한 번만 센다 (새로고침으로 부풀지 않게)
+function countView(g) {
+  if (MOCK || state.admin || state.previewing || !g.current) return;
+  const key = 'aocr-view-' + g.id;
+  const mark = `${new Date().toDateString()}|${g.current.id}`;
+  if (sessionStorage.getItem(key) === mark) return;
+  sessionStorage.setItem(key, mark);
+  fetch(`/api/guides/${g.id}/view`, { method: 'POST' }).catch(() => {}); // 세지 못해도 보는 데 지장이 없다
 }
 
 // 최근 7일 안에 올라온 것 표시
@@ -493,6 +548,75 @@ const emptyBox = (title, desc) => h('div', { class: 'empty' }, h('strong', {}, t
 
 const pageHead = (title, desc, action) =>
   h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, title), desc && h('p', { class: 'muted' }, desc)), action);
+
+// ------------------------------------------------------------ 홈 (통합 검색, 최근 소식)
+let homeQuery = '';
+const searchWords = (q) => q.normalize('NFC').toLowerCase().split(/\s+/).filter(Boolean);
+const hasWords = (words, ...texts) => {
+  const text = texts.join('\n').normalize('NFC').toLowerCase();
+  return words.every((w) => text.includes(w));
+};
+const fileNames = (v) => (v ? [v.file, ...v.attachments].filter(Boolean).map((f) => f.name) : []);
+const HOME_MAX = 5;
+
+function homeRow(attrs, title, badges, meta) {
+  return h('li', {}, h('a', attrs, h('span', { class: 'row-title' }, h('b', {}, title), badges), h('span', { class: 'row-meta' }, meta)));
+}
+const guideRow = (g) => homeRow({ href: '#/guide/' + g.id }, g.title, [g.current ? h('span', { class: 'badge version' }, g.current.version) : h('span', { class: 'badge warn' }, '미게시'), newBadge(g.current && g.current.createdAt), g.hidden && h('span', { class: 'badge' }, '비공개')], [CATEGORY[g.category], g.current && fmtDate(g.current.createdAt).slice(0, 10)].filter(Boolean).join(' · '));
+const noticeRow = (n) => homeRow({ href: '#/notices/' + n.id, onclick: () => noticeOpen.set(n.id, true) }, n.title, [n.status !== 'active' && h('span', { class: 'badge ' + STATUS[n.status][1] }, STATUS[n.status][0]), newBadge(n.status === 'active' && (n.startAt || n.createdAt))], fmtDate(n.startAt || n.createdAt).slice(0, 10));
+const homeBox = (title, more, rows, empty) =>
+  h('section', { class: 'home-box' }, h('div', { class: 'home-box-head' }, h('h2', {}, title), more), rows.length ? h('ul', { class: 'rows' }, rows) : h('p', { class: 'muted home-empty' }, empty));
+
+function homePage() {
+  const count = h('p', { class: 'muted home-count', role: 'status' });
+  const box = h('div', {});
+  const draw = () => {
+    const words = searchWords(homeQuery);
+    if (!words.length) {
+      count.textContent = '';
+      const recent = state.guides.filter((g) => g.current && !g.hidden).sort((a, b) => b.current.createdAt.localeCompare(a.current.createdAt)).slice(0, HOME_MAX);
+      const notices = state.notices.filter((n) => n.status === 'active').slice(0, HOME_MAX);
+      box.replaceChildren(
+        h(
+          'div',
+          { class: 'home-grid' },
+          homeBox('최근 업데이트된 가이드', h('span', { class: 'home-more' }, h('a', { href: '#/user' }, '사용자 가이드'), h('a', { href: '#/dev' }, '개발자 가이드')), recent.map(guideRow), '아직 등록된 가이드가 없습니다.'),
+          homeBox('공지사항', h('a', { class: 'home-more', href: '#/notices' }, '전체 보기'), notices.map(noticeRow), '게시 중인 공지가 없습니다.')
+        )
+      );
+      return;
+    }
+    const sheetRows = state.sheets.flatMap((s) => {
+      const hits = s.rows.filter((r) => hasWords(words, ...r)).length;
+      return hits || hasWords(words, s.title) ? [homeRow({ href: '#/settings/' + s.id, onclick: () => (sheetQuery = hits ? homeQuery : '') }, s.title, null, hits ? `일치하는 행 ${hits}개` : '표 이름 일치')] : [];
+    });
+    const groups = [
+      ...Object.keys(CATEGORY).map((c) => [CATEGORY[c], state.guides.filter((g) => g.category === c && hasWords(words, g.title, g.description, ...fileNames(g.current))).map(guideRow)]),
+      ['공지사항', state.notices.filter((n) => hasWords(words, n.title, n.body, ...n.attachments.map((f) => f.name))).map(noticeRow)],
+      ['관련 사이트', state.links.filter((l) => hasWords(words, l.title, l.description, l.url)).map((l) => homeRow({ href: l.url, target: '_blank', rel: 'noopener noreferrer' }, l.title + ' ↗', null, l.description || l.url))],
+      ['설정값', sheetRows],
+    ].filter(([, rows]) => rows.length);
+    count.textContent = `검색 결과 ${groups.reduce((n, [, rows]) => n + rows.length, 0)}건`;
+    box.replaceChildren(groups.length ? h('div', { class: 'stack' }, groups.map(([title, rows]) => homeBox(title, h('span', { class: 'muted' }, `${rows.length}건`), rows))) : emptyBox('검색 결과가 없습니다.', '단어를 줄이거나 다른 검색어로 찾아보세요. 문서 본문은 검색되지 않습니다.'));
+  };
+  const search = h('input', {
+    type: 'search',
+    placeholder: '가이드, 공지, 관련 사이트, 설정값 검색',
+    'aria-label': '통합 검색',
+    value: homeQuery,
+    oninput: () => {
+      homeQuery = search.value;
+      draw();
+    },
+  });
+  draw();
+  return h(
+    'div',
+    {},
+    h('div', { class: 'hero' }, h('h1', {}, 'Agentic OCR Enterprise 가이드 센터'), h('p', {}, '서비스 이용에 필요한 가이드와 기술 문서, 공지사항을 한곳에서 확인하세요.'), search, count),
+    box
+  );
+}
 
 // ------------------------------------------------------------ 가이드 목록
 const listView = { q: '', sort: 'default' }; // 탭을 옮겨도 유지되는 검색어·정렬
@@ -515,7 +639,7 @@ function searchGuides(category) {
 function guideList(category) {
   const total = state.guides.filter((g) => g.category === category).length;
   const other = category === 'dev' ? 'user' : 'dev';
-  const desc = category === 'dev' ? 'API 연동, 배포, 운영에 필요한 개발 문서입니다.' : 'Agentic OCR 서비스 사용 방법을 안내합니다.';
+  const desc = category === 'dev' ? 'API 연동, 배포, 운영에 필요한 기술 문서를 제공합니다.' : '서비스 사용 방법과 업무별 활용 안내를 제공합니다.';
   const count = h('span', { class: 'muted', role: 'status' });
   const results = h('div', {});
   const draw = () => {
@@ -602,7 +726,12 @@ function guideDetail(g) {
         { class: 'detail-meta' },
         h('span', {}, `게시 ${fmtDate(cur.createdAt)}`),
         cur.author && h('span', {}, `작성 ${cur.author}`),
-        cur.file && h('span', {}, `${cur.file.name} (${fmtSize(cur.file.size)})`),
+        cur.file && h('span', {}, `${cur.file.name} (${fmtSize(cur.file.size)})`)
+      ),
+    cur &&
+      h(
+        'div',
+        { class: 'detail-actions' },
         zipLink(g, cur, 'primary'),
         cur.file && h('a', { class: 'btn small', href: fileUrl(cur.file, true), download: dlName(cur.file) }, cur.attachments.length ? '본문만 다운로드' : '다운로드'),
         cur.file && fileKind(cur.file) === 'pdf' && h('a', { class: 'btn small', href: fileUrl(cur.file), target: '_blank', rel: 'noopener' }, '새 창에서 열기'),
@@ -687,7 +816,7 @@ function guideForm(g, category) {
         kind: 'primary',
         onclick: (btn) =>
           run(btn, async () => {
-            const body = { title: title.value, category: cat.value, description: desc.value, hidden: !open.checked };
+            const body = { title: title.value, category: cat.value, description: desc.value, hidden: !open.checked, rev: g ? g.rev : undefined };
             const saved = g ? await api('PUT', '/api/admin/guides/' + g.id, body) : await api('POST', '/api/admin/guides', body);
             m.close();
             await load();
@@ -1070,7 +1199,7 @@ function versionEditForm(g, v, onSaved) {
             progress.hidden = main + extra === 0;
             if (picked && (!uploaded || uploaded.from !== picked)) uploaded = { from: picked, id: (await uploadFile(picked, (p) => (progress.value = p / (main + extra)))).id };
             const attachments = await attach.ids((p) => (progress.value = (main + p * extra) / (main + extra)));
-            await api('PUT', `/api/admin/guides/${g.id}/versions/${v.id}`, { type: isUrl ? 'url' : 'file', fileId: picked ? uploaded.id : undefined, version: version.value, url: fullUrl(url.value), note: note.value, author: author.value, attachments });
+            await api('PUT', `/api/admin/guides/${g.id}/versions/${v.id}`, { rev: v.rev, type: isUrl ? 'url' : 'file', fileId: picked ? uploaded.id : undefined, version: version.value, url: fullUrl(url.value), note: note.value, author: author.value, attachments });
             m.close();
             toast('버전 정보를 저장했습니다.');
             await onSaved();
@@ -1161,9 +1290,9 @@ function storageInfo() {
 // 공지를 날짜 입력 없이 바로 내리거나 다시 올린다
 async function endNotice(btn, n, end) {
   await run(btn, async () => {
-    await api('PUT', '/api/admin/notices/' + n.id, { title: n.title, body: n.body, popup: n.popup, startAt: n.startAt, endAt: end ? 'now' : null, attachments: n.attachments.map((f) => f.id) });
+    await api('PUT', '/api/admin/notices/' + n.id, { rev: n.rev, archive: !end, title: n.title, body: n.body, popup: n.popup, startAt: n.startAt, endAt: end ? 'now' : null, attachments: n.attachments.map((f) => f.id) });
     await load();
-    toast(end ? '공지를 내렸습니다. 「다시 게시」로 되돌릴 수 있습니다.' : '공지를 다시 게시했습니다. 직접 내릴 때까지 계속 보입니다.');
+    toast(end ? '공지를 내렸습니다. 사용자에게 더 이상 보이지 않으며 「다시 게시」로 되돌릴 수 있습니다.' : '공지를 다시 게시했습니다. 직접 내릴 때까지 계속 보입니다.');
   });
 }
 const noticeButtons = (n) => [
@@ -1398,18 +1527,121 @@ function restoreDialog() {
 
 const ADMIN_TABS = [
   ['', '게시물'],
+  ['contacts', '담당자'],
+  ['stats', '이용 현황'],
   ['trash', '휴지통'],
   ['backup', '백업·배포'],
   ['log', '작업 기록'],
 ];
 let adminQuery = '';
+
+// 오래 손대지 않은 가이드: 내용이 아직 맞는지 확인하도록 관리자에게만 알린다
+const STALE_DAYS = 180;
+const isStale = (g) => g.current && Date.now() - Date.parse(g.updatedAt) > STALE_DAYS * 86400000;
+const staleBadge = (g) => isStale(g) && h('div', {}, h('span', { class: 'badge warn', title: '내용이 아직 맞는지 확인하세요' }, '6개월 이상 지남'));
+
+function statsPanel() {
+  return lazyBox('/api/admin/stats', ({ guides, days, since }) => {
+    const byId = new Map(guides.map((s) => [s.id, s]));
+    const list = state.guides.filter((g) => byId.has(g.id)).map((g) => ({ g, s: byId.get(g.id) }));
+    list.sort((a, b) => b.s.recentViews - a.s.recentViews || b.s.recentDownloads - a.s.recentDownloads || b.s.views - a.s.views);
+    const heads = ['가이드', '구분', `최근 ${days}일 조회`, `최근 ${days}일 다운로드`, '누적 조회', '누적 다운로드', '마지막 이용'];
+    const cells = ({ g, s }) => [g.title, CATEGORY[g.category], s.recentViews, s.recentDownloads, s.views, s.downloads, s.lastAt ? fmtDate(s.lastAt) : '-'];
+    const rows = list.map((x) => h('tr', {}, cells(x).map((v, i) => (i === 0 ? h('td', {}, h('a', { href: '#/guide/' + x.g.id }, v), staleBadge(x.g)) : h('td', { class: i >= 2 && i <= 5 ? 'num' : 'nowrap' }, typeof v === 'number' ? v.toLocaleString('ko-KR') : v)))));
+    return adminBlock(
+      '이용 현황',
+      null,
+      rows.length > 0 && h('button', { class: 'btn small', type: 'button', onclick: () => downloadCsv({ title: '이용 현황', columns: heads }, list.map((x) => cells(x).map(String))) }, '엑셀용 파일(CSV) 받기'),
+      h('p', { class: 'muted block-hint' }, `${fmtDate(since).slice(0, 10)}부터 집계한 횟수입니다. 누가 봤는지는 기록하지 않으며, 관리자로 로그인한 상태의 이용은 빼고 셉니다.`),
+      rows.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'table' }, h('thead', {}, h('tr', {}, heads.map((t, i) => h('th', { scope: 'col', class: i >= 2 && i <= 5 ? 'right' : null }, t)))), h('tbody', {}, rows))) : emptyBox('등록된 가이드가 없습니다.')
+    );
+  });
+}
+
+function contactPanel() {
+  const { items } = state.contacts;
+  return adminBlock(
+    ['담당자', items.length > 0 && h('span', { class: 'muted' }, ` ${items.length}명`)],
+    null,
+    h('button', { class: 'btn small primary', onclick: contactForm }, items.length ? '담당자 수정' : '+ 담당자 등록'),
+    h('p', { class: 'muted block-hint' }, '모든 화면 맨 아래에 이 순서대로 표시됩니다. 로그인하지 않은 사용자에게도 보입니다.'),
+    items.length ? h('div', { class: 'contact-table' }, adminTable(['팀', '이름', '전화번호'], items.map((c) => h('tr', {}, h('td', {}, c.team), h('td', {}, c.name), h('td', { class: 'nowrap' }, c.phone))))) : emptyBox('등록된 담당자가 없습니다.', '등록하면 사용자가 문의할 곳을 바로 찾을 수 있습니다.')
+  );
+}
+
+const MAX_CONTACTS = 20;
+function contactForm() {
+  const { rev, items } = state.contacts;
+  const rows = items.map((c) => ({ ...c }));
+  if (!rows.length) rows.push({ team: '', name: '', phone: '' });
+  const box = h('div', { class: 'contact-edit' });
+  const focusOn = (i, key = 'team') => {
+    const el = box.querySelector(`[data-contact="${i}:${key}"]`);
+    if (el) el.focus();
+  };
+  const update = (i) => {
+    draw();
+    box.dispatchEvent(new Event('input', { bubbles: true })); // 작성 중으로 표시해 실수로 닫히지 않게 한다
+    focusOn(i);
+  };
+  const swap = (a, b) => {
+    [rows[a], rows[b]] = [rows[b], rows[a]];
+    update(b);
+  };
+  const input = (i, key, label, max, extra) => field(label, h('input', { type: 'text', maxlength: max, value: rows[i][key], 'data-contact': `${i}:${key}`, oninput: (e) => (rows[i][key] = e.target.value), ...extra }));
+  const tool = (icon, label, disabled, onclick, cls = '') => h('button', { class: 'btn small move' + cls, type: 'button', disabled, 'aria-label': label, title: label, onclick }, icon);
+  const add = h('button', { class: 'btn small', type: 'button', onclick: () => (rows.push({ team: rows.length ? rows[rows.length - 1].team : '', name: '', phone: '' }), update(rows.length - 1), focusOn(rows.length - 1, 'name')) }, '+ 담당자 추가');
+  const draw = () => {
+    add.disabled = rows.length >= MAX_CONTACTS;
+    box.replaceChildren(
+      ...rows.map((_c, i) =>
+        h(
+          'div',
+          { class: 'contact-row', role: 'group', 'aria-label': `${i + 1}번째 담당자` },
+          input(i, 'team', '팀', 50),
+          input(i, 'name', '이름', 30),
+          input(i, 'phone', '전화번호', 40, { inputmode: 'tel', placeholder: '02-0000-0000' }),
+          h('div', { class: 'contact-tools' }, tool('▲', `${i + 1}번째 담당자를 위로`, i === 0, () => swap(i, i - 1)), tool('▼', `${i + 1}번째 담당자를 아래로`, i === rows.length - 1, () => swap(i, i + 1)), tool('삭제', `${i + 1}번째 담당자 삭제`, false, () => (rows.splice(i, 1), update(Math.min(i, rows.length - 1))), ' danger-text'))
+        )
+      ),
+      ...(rows.length ? [] : [h('p', { class: 'muted' }, '담당자가 없습니다. 이대로 저장하면 화면 아래에 표시되지 않습니다.')])
+    );
+  };
+  draw();
+  const m = openModal({
+    title: '담당자 수정',
+    wide: true,
+    guard: true,
+    body: [h('p', { class: 'hint' }, `모든 화면 맨 아래에 표시됩니다. ${MAX_CONTACTS}명까지 등록할 수 있습니다.`), box, add],
+    actions: [
+      { label: '취소', onclick: () => void m.cancel() },
+      {
+        label: '저장',
+        kind: 'primary',
+        onclick: (btn) =>
+          run(btn, async () => {
+            for (const [i, c] of rows.entries()) {
+              const blank = ['team', 'name', 'phone'].filter((k) => !c[k].trim());
+              if (!blank.length || blank.length === 3) continue;
+              setTimeout(() => focusOn(i, blank[0]));
+              throw new Error(`${i + 1}번째 담당자의 ${{ team: '팀을', name: '이름을', phone: '전화번호를' }[blank[0]]} 입력하세요.`);
+            }
+            await api('PUT', '/api/admin/contacts', { rev, items: rows });
+            m.close();
+            await load();
+            toast('담당자를 저장했습니다.');
+          }),
+      },
+    ],
+  });
+}
 function adminPage(tab = '') {
   const active = ADMIN_TABS.some(([key]) => key === tab) ? tab : '';
-  const panel = { trash: trashPanel, backup: backupPanel, log: auditPanel }[active] || contentPanel;
+  const panel = { contacts: contactPanel, stats: statsPanel, trash: trashPanel, backup: backupPanel, log: auditPanel }[active] || contentPanel;
   return h(
     'section',
     {},
-    pageHead('관리', '가이드·공지·관련 사이트를 관리하고, 백업과 작업 기록을 확인합니다.', h('button', { class: 'btn', onclick: passwordForm }, '비밀번호 변경')),
+    pageHead('관리', '게시물과 담당자를 관리하고, 이용 현황·백업·작업 기록을 확인합니다.', h('button', { class: 'btn', onclick: passwordForm }, '비밀번호 변경')),
     h(
       'nav',
       { class: 'subtabs', 'aria-label': '관리 메뉴' },
@@ -1450,7 +1682,6 @@ function adminSections() {
     const text = texts.join(' ').normalize('NFC').toLowerCase();
     return words.every((w) => text.includes(w));
   };
-  const fileNames = (v) => (v ? [v.file, ...v.attachments].filter(Boolean).map((f) => f.name) : []);
   const section = (title, addLabel, onAdd, headers, rows, emptyText) =>
     h(
       'div',
@@ -1468,10 +1699,10 @@ function adminSections() {
       {},
       moveButtons('guides', g, byCategory.find((list) => list.includes(g)), searching),
       h('td', { class: 'nowrap' }, CATEGORY[g.category]),
-      h('td', {}, h('a', { href: '#/guide/' + g.id }, g.title)),
+      h('td', { class: 'title-cell' }, h('a', { href: '#/guide/' + g.id }, g.title)),
       h('td', {}, cur ? h('span', { class: 'badge version' }, cur.version) : h('span', { class: 'badge warn' }, '미게시'), g.hidden && h('span', { class: 'badge' }, '비공개')),
       h('td', {}, cur ? (cur.file ? cur.file.name : '외부 링크') : '-', cur && cur.attachments.length > 0 && h('div', { class: 'muted' }, `붙임 ${cur.attachments.length}개`)),
-      h('td', {}, fmtDate(g.updatedAt)),
+      h('td', {}, fmtDate(g.updatedAt), staleBadge(g)),
       h(
         'td',
         { class: 'right actions' },
@@ -1515,7 +1746,7 @@ function linksPage() {
   return h(
     'section',
     {},
-    pageHead('관련 사이트', 'Agentic OCR과 연결된 서비스와 참고 사이트입니다.', state.admin && h('button', { class: 'btn primary', onclick: () => linkForm(null) }, '+ 사이트 추가')),
+    pageHead('관련 사이트', '함께 사용하는 서비스와 참고 사이트로 바로 이동합니다.', state.admin && h('button', { class: 'btn primary', onclick: () => linkForm(null) }, '+ 사이트 추가')),
     state.links.length
       ? h(
           'div',
@@ -1549,7 +1780,7 @@ function linkForm(l) {
         kind: 'primary',
         onclick: (btn) =>
           run(btn, async () => {
-            const body = { title: title.value, url: fullUrl(url.value), description: desc.value };
+            const body = { title: title.value, url: fullUrl(url.value), description: desc.value, rev: l ? l.rev : undefined };
             await (l ? api('PUT', '/api/admin/links/' + l.id, body) : api('POST', '/api/admin/links', body));
             m.close();
             await load();
@@ -1619,7 +1850,7 @@ function downloadCsv(s, rows) {
 
 function settingsPage(id) {
   const s = state.sheets.find((x) => x.id === id) || state.sheets[0];
-  const head = pageHead('설정값', '서비스별 경로와 코드를 표로 관리합니다.', state.admin && h('button', { class: 'btn primary', onclick: () => sheetForm(null) }, '+ 탭 추가'));
+  const head = pageHead('설정값', '서비스별 경로와 코드를 확인합니다.', state.admin && h('button', { class: 'btn primary', onclick: () => sheetForm(null) }, '+ 탭 추가'));
   if (!s && !state.admin)
     return h(
       'section',
@@ -1916,34 +2147,42 @@ const period = (n) => (n.startAt || n.endAt ? `${n.startAt ? fmtDate(n.startAt) 
 
 const attachmentList = (files) =>
   files.length > 0 &&
-  h('ul', { class: 'attachments' }, files.map((f) => h('li', {}, h('a', { href: fileUrl(f, true), download: dlName(f) }, '📎 ' + f.name), h('span', { class: 'muted' }, ' ' + fmtSize(f.size)))));
+  h('ul', { class: 'attachments' }, files.map((f) => h('li', {}, h('a', { href: fileUrl(f, true), download: dlName(f) }, f.name), h('span', { class: 'muted' }, ' ' + fmtSize(f.size)))));
 
 const noticeOpen = new Map(); // 펼치거나 접은 상태를 다시 그린 뒤에도 유지한다
 function noticesPage() {
-  const few = state.notices.length <= 3;
+  const now = state.notices.filter((n) => n.status !== 'ended');
+  const past = state.notices.filter((n) => n.status === 'ended');
+  const few = now.length <= 3;
   return h(
     'section',
     {},
-    pageHead('공지사항', null, state.admin && h('button', { class: 'btn primary', onclick: () => noticeForm(null) }, '+ 공지 등록')),
-    state.notices.length
-      ? h(
+    pageHead('공지사항', '서비스 변경, 점검 등 주요 소식을 안내합니다.', state.admin && h('button', { class: 'btn primary', onclick: () => noticeForm(null) }, '+ 공지 등록')),
+    now.length ? noticeList(now, (_n, i) => few || i === 0) : emptyBox('게시 중인 공지가 없습니다.'),
+    past.length > 0 && [h('h2', { class: 'past-head' }, '지난 공지', h('span', { class: 'muted' }, ` ${past.length}건`)), noticeList(past, () => false)]
+  );
+}
+
+const noticeList = (list, openFirst) =>
+        h(
           'div',
           { class: 'stack' },
-          state.notices.map((n, i) =>
+          list.map((n, i) =>
             h(
               'article',
-              { class: 'card notice' },
+              { class: 'card notice', 'data-notice': n.id },
               h(
                 'details',
-                { class: 'card-main', open: (noticeOpen.has(n.id) ? noticeOpen.get(n.id) : few || i === 0) ? '' : null, ontoggle: (e) => noticeOpen.set(n.id, e.currentTarget.open) },
+                { class: 'card-main', open: (noticeOpen.has(n.id) ? noticeOpen.get(n.id) : openFirst(n, i)) ? '' : null, ontoggle: (e) => noticeOpen.set(n.id, e.currentTarget.open) },
                 h(
                   'summary',
                   {},
                   h('div', { class: 'card-top' },
                   h('h2', {}, n.title),
-                  newBadge(n.startAt || n.createdAt),
+                  newBadge(n.status === 'active' && (n.startAt || n.createdAt)),
                   state.admin && h('span', { class: 'badge ' + STATUS[n.status][1] }, STATUS[n.status][0]),
-                  state.admin && n.popup && h('span', { class: 'badge' }, '팝업')
+                  state.admin && n.popup && h('span', { class: 'badge' }, '팝업'),
+                  state.admin && n.status === 'ended' && !n.archive && h('span', { class: 'badge' }, '사용자에게 숨김')
                   ),
                   h('div', { class: 'card-meta' }, state.admin ? `게시 기간: ${period(n)}` : `${fmtDate(n.startAt || n.createdAt)} 게시`, n.attachments.length > 0 && ` · 첨부 ${n.attachments.length}개`)
                 ),
@@ -1954,10 +2193,7 @@ function noticesPage() {
                 h('div', { class: 'admin-bar' }, noticeButtons(n))
             )
           )
-        )
-      : emptyBox('게시 중인 공지가 없습니다.')
-  );
-}
+        );
 
 // 공지 내용 입력: 문법을 몰라도 쓸 수 있게 버튼과 미리보기를 둔다
 function noticeEditor(area, files) {
@@ -2000,6 +2236,7 @@ function noticeForm(n) {
   const startAt = h('input', { type: 'datetime-local', value: n ? toLocalInput(n.startAt) : '' });
   const endAt = h('input', { type: 'datetime-local', value: n ? toLocalInput(n.endAt) : '' });
   const popup = h('input', { type: 'checkbox', checked: n ? n.popup : true });
+  const archive = h('input', { type: 'checkbox', checked: n ? n.archive : true });
   const attach = attachmentPicker(n ? n.attachments : [], { label: '첨부파일', max: 10, hint: '' });
   const progress = h('progress', { max: 1, value: 0, hidden: true });
 
@@ -2014,6 +2251,7 @@ function noticeForm(n) {
       noticeEditor(body, files),
       h('div', { class: 'row' }, field('게시 시작', startAt, '비우면 즉시 게시'), field('게시 종료', endAt, '비우면 계속 게시')),
       h('label', { class: 'check' }, popup, ' 접속 시 팝업으로 띄우기 (게시 기간 동안)'),
+      h('label', { class: 'check' }, archive, ' 게시 기간이 끝나도 「지난 공지」에 남기기'),
       attach.node,
       progress
     ),
@@ -2028,7 +2266,7 @@ function noticeForm(n) {
             attach.check();
             progress.hidden = attach.pendingCount() === 0;
             const ids = await attach.ids((p) => (progress.value = p));
-            const payload = { title: title.value, body: body.value, startAt: fromLocalInput(startAt.value), endAt: fromLocalInput(endAt.value), popup: popup.checked, attachments: ids };
+            const payload = { title: title.value, body: body.value, startAt: fromLocalInput(startAt.value), endAt: fromLocalInput(endAt.value), popup: popup.checked, archive: archive.checked, attachments: ids, rev: n ? n.rev : undefined };
             await (n ? api('PUT', '/api/admin/notices/' + n.id, payload) : api('POST', '/api/admin/notices', payload));
             m.close();
             await load();
@@ -2070,19 +2308,22 @@ function helpDialog() {
     wide: true,
     body: [
       section('가이드 보기', [
-        ['가이드 찾기', '위쪽 메뉴에서 「사용자 가이드」나 「개발자 가이드」를 고르고, 검색창에 제목이나 파일 이름의 일부를 입력하세요.'],
+        ['찾기', '「홈」의 검색창에 단어를 입력하면 가이드, 공지, 관련 사이트, 설정값을 한 번에 찾습니다. 문서 본문은 검색되지 않습니다.'],
         ['내려받기', '가이드를 열고 「전체 다운로드」를 누르면 본문과 붙임 파일이 압축 파일(ZIP) 하나로 저장됩니다. 받은 파일을 마우스 오른쪽 버튼으로 눌러 「압축 풀기」를 한 뒤 여세요.'],
         ['받은 파일 위치', '보통 내 PC의 「다운로드」 폴더에 저장됩니다. 파일 이름은 가이드 제목으로 시작합니다.'],
         ['문서가 보이지 않을 때', '「새 창에서 열기」나 다운로드를 이용하세요. 화면 전체가 이상하면 크롬(Chrome)이나 엣지(Edge) 최신 버전으로 접속하세요.'],
         state.sheets.length > 0 && ['설정값 복사', '「설정값」 메뉴의 표에서 값 옆의 「복사」를 누르면 그대로 붙여 넣을 수 있습니다.'],
         ['다른 사람에게 알려주기', '가이드를 열고 「주소 복사」를 누른 뒤 메신저나 메일에 붙여 넣으세요.'],
-        ['공지 다시 보기', '팝업을 닫았어도 「공지사항」 메뉴에서 다시 볼 수 있습니다.'],
+        ['공지 다시 보기', '팝업을 닫았어도 「공지사항」 메뉴에서 다시 볼 수 있습니다. 기간이 끝난 공지는 아래쪽 「지난 공지」에 있습니다.'],
+        state.contacts.items.length > 0 && ['문의하기', '화면 맨 아래의 「담당자」에서 연락처를 확인하세요.'],
       ].filter(Boolean)),
       state.admin &&
         section('관리자', [
           ['새 가이드 올리기', '「관리」 → 「+ 가이드 추가」에서 제목을 입력하고 파일을 고른 뒤 「게시」를 누르세요.'],
           ['내용이 바뀌었을 때', '「새 버전」으로 새 파일을 올리세요. 이전 파일은 사용자에게 보이지 않지만 보관됩니다.'],
           ['잘못 올렸을 때', '「버전 관리」에서 이전 버전의 「이 버전으로 되돌리기」를 누르면 바로 바뀝니다.'],
+          ['담당자 바꾸기', '「관리」 → 「담당자」에서 팀, 이름, 전화번호를 여러 명 등록하고 순서를 바꿀 수 있습니다. 모든 화면 맨 아래에 표시됩니다.'],
+          ['얼마나 쓰는지 확인하기', '「관리」 → 「이용 현황」에서 가이드별 조회·다운로드 수를 볼 수 있습니다.'],
           ['잠시 숨기기', '「수정」에서 「사용자 화면에 공개」를 끄세요.'],
           ['잘못 삭제했을 때', '「관리」 → 「휴지통」에서 「복원」을 누르세요. 삭제한 지 30일이 지나면 자동으로 지워집니다.'],
           ['백업하기', '「관리」 → 「백업·배포」에서 「전체 백업 받기」를 누르고, 받은 파일을 다른 곳에 보관하세요. 한 달에 한 번 이상 권합니다.'],
@@ -2090,7 +2331,7 @@ function helpDialog() {
           ['설정값 관리하기', '「설정값」 → 「표 수정」에서 행(서비스)과 열(항목)을 추가하세요. 엑셀에서 복사해 붙여 넣을 수도 있습니다.'],
           ['설정값을 잘못 저장했을 때', '「설정값」 → 「이전 내용」에서 저장하기 전 표를 불러온 뒤 「저장」을 누르세요.'],
           ['사용자 화면 확인하기', '오른쪽 위 「사용자 화면 보기」를 누르면 일반 사용자에게 보이는 그대로 볼 수 있습니다. 로그아웃하지 않아도 됩니다.'],
-          ['공지 띄우기', '「+ 공지 등록」에서 기간을 정하면 그 기간에만 보입니다. 팝업으로 띄울지도 고를 수 있습니다. 바로 내리려면 「게시 종료」를 누르세요.'],
+          ['공지 띄우기', '「+ 공지 등록」에서 기간을 정하면 그 기간에만 보입니다. 팝업으로 띄울지도 고를 수 있습니다. 바로 내리려면 「게시 종료」를 누르세요. 이때는 「지난 공지」에도 남지 않습니다.'],
         ]),
     ],
     actions: [{ label: '닫기', kind: 'primary', onclick: () => m.close() }],
@@ -2140,7 +2381,7 @@ function loginDialog(message) {
 async function logout() {
   await run(null, async () => {
     await api('POST', '/api/admin/logout', {});
-    if (currentRoute().name === 'admin') location.hash = '#/user';
+    if (currentRoute().name === 'admin') location.hash = '#/home';
     await load();
     toast('로그아웃했습니다.');
   });
@@ -2153,6 +2394,13 @@ window.addEventListener('hashchange', () => {
   render();
   refresh(3000);
 });
+document.getElementById('tabs').addEventListener('scroll', tabsHint, { passive: true });
+window.addEventListener('resize', () => {
+  const active = document.querySelector('#tabs .active');
+  if (active) active.parentElement.scrollLeft = active.offsetLeft - active.parentElement.offsetLeft - (active.parentElement.clientWidth - active.offsetWidth) / 2;
+  tabsHint();
+});
+document.getElementById('skip').addEventListener('click', () => document.getElementById('view').focus());
 window.addEventListener('focus', () => refresh(30000));
 document.addEventListener('visibilitychange', () => refresh(30000));
 setInterval(() => refresh(240000), 300000);

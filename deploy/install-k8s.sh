@@ -1,5 +1,5 @@
 #!/bin/sh
-# Agentic OCR 가이드 센터 - 폐쇄망 k8s 설치/업데이트 (인터넷 불필요)
+# Agentic OCR Enterprise 가이드 센터 - 폐쇄망 k8s 설치/업데이트 (인터넷 불필요)
 #
 #   ./install-k8s.sh          점검 -> 이미지 올리기 -> 배포
 #   ./install-k8s.sh check    점검만 (아무것도 바꾸지 않음)

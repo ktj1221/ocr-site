@@ -70,9 +70,63 @@ p { margin: 0; }
 .tab.active { color: var(--brand); border-bottom-color: var(--brand); }
 .admin-on { display: flex; align-items: center; gap: 8px; }
 
+.brand-text { display: grid; line-height: 1.25; }
+.brand-text span { color: var(--muted); font-size: 11.5px; font-weight: 600; }
+.brand-text b { font-size: 16px; }
+.tabs { scrollbar-width: none; }
+.tabs::-webkit-scrollbar { display: none; }
+.tabs.more-right { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 44px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 44px), transparent); }
+.tabs.more-left { -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 44px), transparent); mask-image: linear-gradient(to left, #000 calc(100% - 44px), transparent); }
+.tabs.more-left.more-right { -webkit-mask-image: linear-gradient(to right, transparent, #000 44px, #000 calc(100% - 44px), transparent); mask-image: linear-gradient(to right, transparent, #000 44px, #000 calc(100% - 44px), transparent); }
+.skip { position: fixed; left: 12px; top: -60px; z-index: 300; padding: 10px 16px; border: 0; border-radius: 8px; background: var(--brand-dark); color: #fff; font: inherit; font-weight: 600; }
+.skip:focus { top: 10px; }
+
+/* 관리자는 메뉴와 버튼이 많아 좁은 화면에서 메뉴를 아랫줄로 내린다 */
+@media (max-width: 1180px) {
+  .topbar:has(.admin-on) { flex-wrap: wrap; gap: 0 12px; padding-top: 8px; }
+  .topbar:has(.admin-on) .brand { flex: 1; }
+  .topbar:has(.admin-on) .tabs { order: 3; flex-basis: 100%; min-height: 42px; margin-left: -14px; }
+}
+@media (max-width: 480px) {
+  .topbar:has(.admin-on) .brand-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+
+/* ---------- 홈 ---------- */
+.hero { padding: 16px 0 14px; }
+.hero h1 { font-size: 30px; letter-spacing: -0.01em; }
+.hero p { margin-top: 6px; color: var(--muted); }
+.hero input[type="search"] { max-width: 640px; margin-top: 20px; padding: 13px 16px; font-size: 16px; }
+.hero .home-count { min-height: 22px; margin-top: 10px; }
+.home-grid { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 20px; align-items: start; }
+.home-box { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); overflow: hidden; }
+.home-box-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 14px; padding: 16px 20px 12px; }
+.home-box-head h2 { font-size: 17px; }
+.home-more { display: inline-flex; gap: 14px; font-size: 13.5px; }
+.home-empty { padding: 20px; border-top: 1px solid var(--line); }
+.rows { list-style: none; margin: 0; padding: 0; }
+.rows a { display: flex; align-items: baseline; justify-content: space-between; gap: 4px 16px; padding: 12px 20px; border-top: 1px solid var(--line); color: inherit; text-decoration: none; }
+.rows a:hover { background: #f4f8ff; }
+.rows a:hover b { color: var(--brand); }
+.rows a:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
+.row-title b { font-weight: 600; }
+.row-meta { flex: 0 1 auto; max-width: 45%; color: var(--muted); font-size: 13px; text-align: right; }
+.past-head { margin: 32px 0 12px; font-size: 18px; }
+
 /* ---------- 본문 ---------- */
 .view { flex: 1; width: 100%; max-width: 1120px; margin: 0 auto; padding: 32px 28px 48px; outline: none; }
-.footer { padding: 18px; text-align: center; color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--line); }
+.footer { padding: 20px 28px; color: var(--muted); font-size: 13px; background: var(--surface); border-top: 1px solid var(--line); }
+.footer-inner { display: grid; gap: 14px; max-width: 1064px; margin: 0 auto; }
+.footer-info { font-size: 12.5px; }
+.contacts-head { display: flex; align-items: center; gap: 10px; }
+.contacts-head h2 { color: var(--text); font-size: 13.5px; }
+.contacts { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 4px 28px; margin: 8px 0 0; padding: 0 0 14px; list-style: none; border-bottom: 1px solid var(--line); }
+.contacts li { display: flex; flex-wrap: wrap; gap: 0 10px; }
+.contacts b { color: var(--text); font-weight: 600; }
+.contacts a { color: var(--brand-dark); text-decoration: none; white-space: nowrap; }
+.contacts a:hover { text-decoration: underline; }
+.contact-edit { display: grid; gap: 12px; margin: 14px 0; }
+.contact-row { display: grid; grid-template-columns: 1.4fr 1fr 1.2fr auto; gap: 10px; align-items: end; }
+.contact-tools { padding-bottom: 7px; white-space: nowrap; }
 .footer #appInfo span { display: inline-block; white-space: nowrap; }
 .footer #appInfo span::before { content: "·"; margin: 0 6px; }
 .block-hint { margin: -4px 0 12px; }
@@ -131,6 +185,7 @@ a.card-main:focus-visible { outline: 2px solid var(--brand); outline-offset: -2p
 .detail-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; margin-top: 12px; font-size: 13.5px; color: var(--muted); }
 .note { margin-top: 14px; padding: 12px 16px; background: var(--brand-soft); border-radius: 8px; font-size: 14px; }
 .note p { white-space: pre-wrap; }
+.detail-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
 .viewer { margin-top: 20px; }
 .pdf { display: block; width: 100%; height: calc(100vh - 150px); min-height: 520px; border: 1px solid var(--line); border-radius: var(--radius); background: #fff; }
 .guide-img { max-width: 100%; border: 1px solid var(--line); border-radius: var(--radius); }
@@ -242,6 +297,7 @@ progress { width: 100%; height: 8px; margin-top: 14px; accent-color: var(--brand
 .table th.right { text-align: right; }
 .table th:not(.right) { text-align: left; }
 .table th { padding: 8px 10px; color: var(--muted); font-size: 12.5px; border-bottom: 1px solid var(--line); }
+.table td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .table td { padding: 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
 .table tr.current td { background: #f4f8ff; }
 .sub { margin: 22px 0 8px; font-size: 14px; }
@@ -270,6 +326,11 @@ progress { width: 100%; height: 8px; margin-top: 14px; accent-color: var(--brand
 .table .attachments { margin-top: 6px; font-size: 13px; }
 .actions { white-space: nowrap; }
 .actions .btn { margin-left: 4px; }
+.title-cell { min-width: 130px; }
+@media (min-width: 761px) and (max-width: 1180px) {
+  .table-wrap:not(.compact) .actions { white-space: normal; min-width: 170px; }
+  .actions .btn { margin-bottom: 4px; }
+}
 .admin-section { margin-bottom: 32px; scroll-margin-top: 76px; }
 .storage { margin: 0 0 14px; }
 .storage.low { color: var(--danger); font-weight: 700; }
@@ -285,11 +346,22 @@ progress { width: 100%; height: 8px; margin-top: 14px; accent-color: var(--brand
 .table .badge:first-child { margin-left: 0; }
 
 @media (max-width: 760px) {
-  .brand-long { display: none; }
+  .hero { padding: 4px 0 10px; }
+  .hero h1 { font-size: 24px; }
+  .home-grid { grid-template-columns: minmax(0, 1fr); }
+  .rows a { flex-wrap: wrap; }
+  .row-meta { max-width: 100%; text-align: left; }
+  .footer { padding: 18px 16px; }
+  .contacts { grid-template-columns: 1fr; gap: 8px; }
+  .contact-row { grid-template-columns: 1fr 1fr; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+  .contact-row > :nth-child(1) { grid-column: 1 / -1; }
+  .contact-tools { grid-column: 1 / -1; padding: 0; }
   .admin-on .badge { display: none; } /* 「관리」 탭과 로그아웃 버튼으로 구분된다 */
   .table-scroll .table { min-width: 560px; }
   .table-wrap .table { min-width: 940px; }
   .table-wrap.compact .table { min-width: 480px; }
+  .contact-table .table-wrap .table { min-width: 0; }
+  .contact-table .table-wrap .table th, .contact-table .table-wrap .table td { padding-left: 12px; padding-right: 12px; }
   .footer #appInfo { display: block; }
   .footer #appInfo span:first-child::before { content: none; }
   .list-tools input { flex: 1 1 100%; }
@@ -354,4 +426,10 @@ input[type="file"]::file-selector-button:hover { background: #f1f4f8; }
   .sheet.table-wrap .table td { min-width: 230px; padding-left: 12px; padding-right: 12px; }
   .sheet.table-wrap .table td:first-child { min-width: 170px; }
   .sheet.table-wrap .table th { padding-left: 12px; padding-right: 12px; }
+}
+
+@media print {
+  .topbar, .footer, .toast, .skip, .detail-actions, .admin-bar, .doc-contents, .back { display: none !important; }
+  .doc-layout { display: block; }
+  .doc { padding: 0; border: 0; box-shadow: none; }
 }

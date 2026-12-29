@@ -1,5 +1,5 @@
 #!/bin/sh
-# Agentic OCR 가이드 센터 - 폐쇄망 서버 설치/업데이트 스크립트
+# Agentic OCR Enterprise 가이드 센터 - 폐쇄망 서버 설치/업데이트 스크립트
 #
 #   ADMIN_PASSWORD='비밀번호' ./run.sh
 #

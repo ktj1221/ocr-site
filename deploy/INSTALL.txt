@@ -1,5 +1,5 @@
-Agentic OCR 가이드 센터 - 폐쇄망 설치 안내
-==========================================
+Agentic OCR Enterprise 가이드 센터 - 폐쇄망 설치 안내
+=====================================================
 
 이 묶음에는 실행에 필요한 것이 모두 들어 있습니다. (인터넷 연결 불필요)
   - agentic-ocr-guide-image-<버전>.tar : 컨테이너 이미지 (Node.js 런타임 + 사이트)
@@ -52,6 +52,7 @@ Agentic OCR 가이드 센터 - 폐쇄망 설치 안내
 
 4. 운영
    상태 확인: podman ps / curl http://localhost:8080/healthz
+   저장소 확인(모니터링용, 이상이 있으면 503): curl http://localhost:8080/healthz/storage
    로그:      podman logs -f agentic-ocr-guide
    중지:      podman stop agentic-ocr-guide
    서버 재부팅 후 자동 시작(rootless):

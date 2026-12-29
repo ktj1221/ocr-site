@@ -30,7 +30,7 @@ html = must(html, '<body>', `<body>\n  ${BANNER}`);
 html = must(html, '<script src="vendor/purify.min.js"></script>', js('vendor/purify.min.js'));
 html = must(html, '<script src="vendor/marked.umd.js"></script>', js('vendor/marked.umd.js'));
 html = must(html, '<script src="app.js"></script>', `<script>window.AOCR_BUILD = ${JSON.stringify({ version: VERSION, builtAt: new Date().toISOString() })};</script>\n` + js('mock-api.js') + '\n' + js('app.js'));
-html = must(html, '<title>Agentic OCR 가이드 센터</title>', '<title>Agentic OCR 가이드 센터 (미리보기)</title>');
+html = must(html, '<title>Agentic OCR Enterprise 가이드 센터</title>', '<title>Agentic OCR Enterprise 가이드 센터 (미리보기)</title>');
 
 const out = path.join(ROOT, 'dist', 'agentic-ocr-guide-preview.html');
 fs.mkdirSync(path.dirname(out), { recursive: true });

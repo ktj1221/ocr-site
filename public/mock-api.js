@@ -19,6 +19,9 @@
   for (const g of db.guides) for (const v of g.versions) v.attachments = v.attachments || [];
   if (!db.deleted) db.deleted = [];
   if (!db.audit) db.audit = [];
+  if (!db.contacts) db.contacts = { rev: 1, items: [] };
+  for (const x of [...db.guides, ...db.guides.flatMap((g) => g.versions), ...db.notices, ...db.links]) x.rev = x.rev || 1;
+  const nextRev = (body, item) => (body.rev !== undefined && body.rev !== item.rev ? fail('그 사이 다른 관리자가 이 내용을 수정했습니다. 새로고침(F5)해서 최신 내용에 다시 반영하세요.') : (item.rev || 1) + 1);
   const audit = (action, target = '', detail = '') => {
     db.audit = [{ at: nowIso(), ip: '미리보기', action, target, detail }, ...db.audit].slice(0, 1000);
   };
@@ -102,12 +105,12 @@
     const f = db.files[id];
     return f ? { id, name: f.name, size: f.size, mime: f.mime, sha256: f.sha256 } : null;
   };
-  const viewVersion = (v) => ({ id: v.id, version: v.version, type: v.type, url: v.url || null, note: v.note, author: v.author, createdAt: v.createdAt, file: v.fileId ? viewFile(v.fileId) : null, attachments: v.attachments.map(viewFile).filter(Boolean) });
+  const viewVersion = (v) => ({ id: v.id, rev: v.rev, version: v.version, type: v.type, url: v.url || null, note: v.note, author: v.author, createdAt: v.createdAt, file: v.fileId ? viewFile(v.fileId) : null, attachments: v.attachments.map(viewFile).filter(Boolean) });
   const currentVersion = (g) => g.versions.find((v) => v.id === g.currentVersionId) || null;
   const viewGuide = (g, admin) => {
     const cur = currentVersion(g);
     const out = { id: g.id, title: g.title, category: g.category, description: g.description, updatedAt: g.updatedAt, current: cur ? viewVersion(cur) : null };
-    if (admin) Object.assign(out, { versionCount: g.versions.length, hidden: !!g.hidden });
+    if (admin) Object.assign(out, { rev: g.rev, versionCount: g.versions.length, hidden: !!g.hidden });
     return out;
   };
   const noticeStatus = (n) => {
@@ -116,6 +119,7 @@
     if (n.endAt && Date.parse(n.endAt) < now) return 'ended';
     return 'active';
   };
+  const noticeVisible = (n) => noticeStatus(n) === 'active' || (noticeStatus(n) === 'ended' && !!n.archive);
   const viewSheet = ({ history, ...s }) => s;
   const viewNotice = (n) => ({ ...n, status: noticeStatus(n), attachments: n.attachments.map(viewFile).filter(Boolean) });
 
@@ -149,7 +153,7 @@
     const endAt = b.endAt === 'now' ? new Date(Date.now() - 1).toISOString() : b.endAt || null;
     if (startAt && endAt && startAt > endAt) fail('게시 종료일이 시작일보다 빠릅니다.');
     const attachments = attachmentIds(b.attachments, 10);
-    return { title: text(b.title, '제목', 100, true), body: text(b.body, '내용', 10000), startAt, endAt, popup: b.popup !== false, attachments };
+    return { title: text(b.title, '제목', 100, true), body: text(b.body, '내용', 10000), startAt, endAt, popup: b.popup !== false, archive: b.archive !== false, attachments };
   };
 
   // ---------------------------------------------------------- API
@@ -168,7 +172,8 @@
         guides: db.guides.filter((g) => admin || (currentVersion(g) && !g.hidden)).map((g) => viewGuide(g, admin)),
         links: db.links,
         sheets: db.sheets.filter((s) => admin || s.public).map(viewSheet),
-        notices: db.notices.filter((n) => admin || noticeStatus(n) === 'active').map(viewNotice).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+        notices: db.notices.filter((n) => admin || noticeVisible(n)).map(viewNotice).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+        contacts: db.contacts,
         maxUploadMb: MAX_UPLOAD_MB,
       };
     }
@@ -194,13 +199,13 @@
       }
       // --- 가이드
       if (key === 'POST /api/admin/guides') {
-        const g = { id: newId(), ...guideFields(body), currentVersionId: null, versions: [], history: [], createdAt: nowIso(), updatedAt: nowIso() };
+        const g = { id: newId(), rev: 1, ...guideFields(body), currentVersionId: null, versions: [], history: [], createdAt: nowIso(), updatedAt: nowIso() };
         db.guides.push(g);
         return viewGuide(g, true);
       }
       if ((m = /^(PUT|DELETE) \/api\/admin\/guides\/(\w+)$/.exec(key))) {
         const g = findGuide(m[2]);
-        if (m[1] === 'PUT') return viewGuide(Object.assign(g, guideFields(body)), true);
+        if (m[1] === 'PUT') return viewGuide(Object.assign(g, guideFields(body), { rev: nextRev(body, g) }), true);
         db.guides = db.guides.filter((x) => x !== g);
         moveToTrash('guide', g, g.title);
         return { ok: true };
@@ -213,7 +218,7 @@
         const g = findGuide(m[1]);
         const version = text(body.version, '버전', 30, true);
         if (g.versions.some((v) => v.version.toLowerCase() === version.toLowerCase())) fail(`이미 등록된 버전입니다: ${version}`);
-        const v = { id: newId(), version, type: body.type === 'url' ? 'url' : 'file', fileId: null, url: null, attachments: attachmentIds(body.attachments, 20), note: text(body.note, '변경 내용', 1000), author: text(body.author, '작성자', 50), createdAt: nowIso() };
+        const v = { id: newId(), rev: 1, version, type: body.type === 'url' ? 'url' : 'file', fileId: null, url: null, attachments: attachmentIds(body.attachments, 20), note: text(body.note, '변경 내용', 1000), author: text(body.author, '작성자', 50), createdAt: nowIso() };
         if (v.type === 'url') v.url = httpUrl(body.url, '링크 주소');
         else if (!db.files[body.fileId]) fail('업로드된 파일을 찾을 수 없습니다.');
         else v.fileId = body.fileId;
@@ -239,7 +244,7 @@
           if (type === 'file' && !db.files[fileId]) fail('본문 파일을 선택하세요.');
           const before = versionFileIds(v);
           if (type !== v.type || fileId !== v.fileId || url !== v.url) g.history.push({ at: nowIso(), action: 'replace', version, from: null, author });
-          Object.assign(v, { version, note, author, type, fileId, url, attachments });
+          Object.assign(v, { rev: nextRev(body, v), version, note, author, type, fileId, url, attachments });
           const removed = before.filter((id) => !versionFileIds(v).includes(id));
           removed.forEach(removeFile);
           if (v.id === g.currentVersionId) g.updatedAt = nowIso();
@@ -270,13 +275,13 @@
       }
       // --- 관련 사이트
       if (key === 'POST /api/admin/links') {
-        const link = { id: newId(), ...linkFields(body) };
+        const link = { id: newId(), rev: 1, ...linkFields(body) };
         db.links.push(link);
         return link;
       }
       if ((m = /^(PUT|DELETE) \/api\/admin\/links\/(\w+)$/.exec(key))) {
         const link = db.links.find((x) => x.id === m[2]) || fail('찾을 수 없습니다.');
-        if (m[1] === 'PUT') return Object.assign(link, linkFields(body));
+        if (m[1] === 'PUT') return Object.assign(link, linkFields(body), { rev: nextRev(body, link) });
         db.links = db.links.filter((x) => x !== link);
         moveToTrash('link', link, link.title);
         return { ok: true };
@@ -317,7 +322,7 @@
       }
       // --- 공지
       if (key === 'POST /api/admin/notices') {
-        const n = { id: newId(), ...noticeFields(body), createdAt: nowIso(), updatedAt: nowIso() };
+        const n = { id: newId(), rev: 1, ...noticeFields(body), createdAt: nowIso(), updatedAt: nowIso() };
         db.notices.push(n);
         return viewNotice(n);
       }
@@ -325,7 +330,7 @@
         const n = db.notices.find((x) => x.id === m[2]) || fail('찾을 수 없습니다.');
         const before = n.attachments;
         if (m[1] === 'PUT') {
-          Object.assign(n, noticeFields(body), { updatedAt: nowIso() });
+          Object.assign(n, noticeFields(body), { rev: nextRev(body, n), updatedAt: nowIso() });
           before.filter((id) => !n.attachments.includes(id)).forEach(removeFile);
           return viewNotice(n);
         }
@@ -333,6 +338,16 @@
         moveToTrash('notice', n, n.title);
         return { ok: true };
       }
+      // --- 담당자 · 이용 현황
+      if (key === 'PUT /api/admin/contacts') {
+        const items = body.items.map((c) => ({ team: text(c.team, '팀', 50), name: text(c.name, '이름', 30), phone: text(c.phone, '전화번호', 40) })).filter((c) => c.team || c.name || c.phone);
+        if (items.some((c) => !c.team || !c.name || !c.phone)) fail('팀, 이름, 전화번호를 모두 입력하세요.');
+        if (items.length > 20) fail('담당자는 20명까지 등록할 수 있습니다.');
+        db.contacts = { rev: nextRev(body, db.contacts), items };
+        audit('담당자 수정', '', `${items.length}명`);
+        return db.contacts;
+      }
+      if (key === 'GET /api/admin/stats') return { since: nowIso(), days: 30, guides: db.guides.map((g) => ({ id: g.id, recentViews: 0, recentDownloads: 0, views: 0, downloads: 0, lastAt: null })) };
       // --- 휴지통 · 작업 기록 · 백업
       if (key === 'GET /api/admin/trash')
         return { keepDays: 30, items: db.deleted.map((t) => ({ id: t.id, kind: t.kind, title: t.title, at: t.at, expiresAt: new Date(Date.parse(t.at) + 30 * 86400000).toISOString(), size: deletedFileIds(t).reduce((sum, id) => sum + (db.files[id] ? db.files[id].size : 0), 0) })).reverse() };

@@ -1,7 +1,7 @@
 {
   "name": "agentic-ocr-guide",
-  "version": "1.7.0",
-  "description": "Agentic OCR 개발자/사용자 가이드 센터",
+  "version": "1.8.0",
+  "description": "Agentic OCR Enterprise 개발자/사용자 가이드 센터",
   "private": true,
   "main": "server/server.js",
   "scripts": {

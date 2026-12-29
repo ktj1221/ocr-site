@@ -64,7 +64,7 @@ spec:
             failureThreshold: 6
           resources:
             requests: { cpu: 100m, memory: 128Mi }
-            limits: { memory: 512Mi }
+            limits: { cpu: "1", memory: 512Mi }
       volumes:
         - name: data
           persistentVolumeClaim:
