@@ -9,6 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
 const pub = (rel) => fs.readFileSync(path.join(ROOT, 'public', rel), 'utf8');
 // 인라인 스크립트 안의 "</script" 가 태그를 닫아버리지 않도록 처리
 const js = (rel) => `<script>\n${pub(rel).replace(/<\/script/gi, '<\\/script')}\n</script>`;
@@ -28,7 +29,7 @@ html = must(html, '<link rel="stylesheet" href="style.css">', `<style>\n${pub('s
 html = must(html, '<body>', `<body>\n  ${BANNER}`);
 html = must(html, '<script src="vendor/purify.min.js"></script>', js('vendor/purify.min.js'));
 html = must(html, '<script src="vendor/marked.umd.js"></script>', js('vendor/marked.umd.js'));
-html = must(html, '<script src="app.js"></script>', js('mock-api.js') + '\n' + js('app.js'));
+html = must(html, '<script src="app.js"></script>', `<script>window.AOCR_BUILD = ${JSON.stringify({ version: VERSION, builtAt: new Date().toISOString() })};</script>\n` + js('mock-api.js') + '\n' + js('app.js'));
 html = must(html, '<title>Agentic OCR 가이드 센터</title>', '<title>Agentic OCR 가이드 센터 (미리보기)</title>');
 
 const out = path.join(ROOT, 'dist', 'agentic-ocr-guide-preview.html');

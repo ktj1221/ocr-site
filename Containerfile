@@ -13,6 +13,9 @@ COPY package.json ./
 COPY server ./server
 COPY public ./public
 
+# 화면에 빌드 시각 표시
+RUN node -e "require('fs').writeFileSync('build.json', JSON.stringify({ builtAt: new Date().toISOString() }))"
+
 RUN mkdir -p /data && chown -R node:node /data
 USER node
 

@@ -83,6 +83,7 @@ function appLayer() {
     }
   };
   addFile('package.json');
+  entries.push({ name: 'app/build.json', mode: 0o644, data: Buffer.from(JSON.stringify({ builtAt: NOW.toISOString() })) }); // 화면에 빌드 시각 표시
   addDir('server');
   addDir('public');
   // 데이터 폴더는 컨테이너 실행 계정(node, uid 1000) 소유 - 볼륨이 이 소유권을 물려받는다

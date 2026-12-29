@@ -29,9 +29,9 @@ chmod 750 /export/agentic-ocr-guide
 ## 3. 이미지 올리기
 
 ```bash
-podman load -i agentic-ocr-guide-image-1.5.1.tar
-podman tag localhost/agentic-ocr-guide:1.5.1 registry.example.internal/agentic-ocr-guide:1.5.1
-podman push registry.example.internal/agentic-ocr-guide:1.5.1
+podman load -i agentic-ocr-guide-image-1.7.0.tar
+podman tag localhost/agentic-ocr-guide:1.7.0 registry.example.internal/agentic-ocr-guide:1.7.0
+podman push registry.example.internal/agentic-ocr-guide:1.7.0
 ```
 
 ## 4. 배포
@@ -59,8 +59,8 @@ kubectl -n agentic-ocr-guide rollout restart deploy/agentic-ocr-guide
 ## 운영 시 주의
 
 - **Pod를 2개 이상으로 늘리지 마세요.** 데이터를 서로 덮어씁니다. HPA도 쓰지 않습니다.
-- 업데이트하면 새 Pod가 뜰 때까지 접속이 잠시 끊기고, 관리자는 다시 로그인해야 합니다.
-- 백업 대상은 NFS 폴더 전체(`db.json`, `files/`)입니다.
+- 업데이트하면 새 Pod가 뜰 때까지 접속이 잠시 끊깁니다. 관리자 로그인은 유지됩니다. (1.5.x 이하에서 올릴 때는 한 번 다시 로그인)
+- 백업은 사이트의 「관리」 → 「백업·배포」 → 「전체 백업 받기」로 받을 수 있습니다. 저장소를 직접 백업한다면 NFS 폴더 전체가 대상입니다.
 - Ingress에서 TLS를 끝내지 않으면 관리자 비밀번호가 평문으로 전송됩니다.
 
 ## 문제 확인

@@ -73,6 +73,11 @@ p { margin: 0; }
 /* ---------- 본문 ---------- */
 .view { flex: 1; width: 100%; max-width: 1120px; margin: 0 auto; padding: 32px 28px 48px; outline: none; }
 .footer { padding: 18px; text-align: center; color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--line); }
+.footer #appInfo span { display: inline-block; white-space: nowrap; }
+.footer #appInfo span::before { content: "·"; margin: 0 6px; }
+.block-hint { margin: -4px 0 12px; }
+.panel { display: grid; gap: 8px; padding: 18px 20px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
+.panel-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
 
 .page-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; margin-bottom: 22px; flex-wrap: wrap; }
 .page-head p { margin-top: 4px; }
@@ -88,13 +93,24 @@ a.card-main:focus-visible { outline: 2px solid var(--brand); outline-offset: -2p
 .card-top h2 { flex: 1; font-size: 16.5px; }
 .card-desc { margin-top: 6px; color: var(--muted); }
 .card-meta { margin-top: 10px; font-size: 12.5px; color: var(--muted); }
-.notice .md { margin-top: 12px; }
+.notice .md { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+.notice summary { position: relative; margin: -18px -20px; padding: 18px 20px 18px 42px; list-style: none; cursor: pointer; }
+.notice details[open] summary { margin-bottom: 0; padding-bottom: 0; }
+.notice summary::-webkit-details-marker { display: none; }
+.notice summary::before { content: "▶"; position: absolute; left: 19px; top: 23px; color: var(--muted); font-size: 11px; }
+.notice details[open] summary::before { content: "▼"; }
+.notice summary:hover h2 { color: var(--brand); }
+.notice summary:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
+.notice .card-meta { margin-top: 4px; }
 
 .admin-bar { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 14px; background: #f8fafc; border-top: 1px dashed var(--line); }
+.card .admin-bar { gap: 5px; padding: 10px 12px; }
+.card .admin-bar .btn { padding: 4px 7px; }
 .detail-head .admin-bar { margin-top: 14px; border: 1px dashed var(--line); border-radius: 8px; }
 
 .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; background: #eef1f5; color: var(--muted); margin-left: 6px; }
 .card-top .badge { margin-left: 0; }
+.badge.new { background: #fdecea; color: #b3261e; }
 .badge.version { background: var(--brand-soft); color: var(--brand-dark); }
 .badge.admin { background: var(--warn-soft); color: var(--warn); margin: 0; }
 .badge.ok { background: var(--ok-soft); color: var(--ok); }
@@ -119,6 +135,18 @@ a.card-main:focus-visible { outline: 2px solid var(--brand); outline-offset: -2p
 .pdf { display: block; width: 100%; height: calc(100vh - 150px); min-height: 520px; border: 1px solid var(--line); border-radius: var(--radius); background: #fff; }
 .guide-img { max-width: 100%; border: 1px solid var(--line); border-radius: var(--radius); }
 .doc { padding: 32px 40px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
+.doc-layout { display: grid; grid-template-columns: minmax(0, 1fr) 230px; gap: 20px; align-items: start; }
+.doc-contents { position: sticky; top: 78px; max-height: calc(100vh - 98px); overflow-y: auto; padding: 14px 16px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); font-size: 13.5px; }
+.doc-contents ul { list-style: none; margin: 8px 0 0; padding: 0; }
+.doc-contents .level-1 { padding-left: 12px; }
+.doc-contents .level-2 { padding-left: 24px; }
+.doc-contents button { width: 100%; padding: 4px 6px; border: 0; border-radius: 5px; background: none; color: var(--muted); font: inherit; text-align: left; cursor: pointer; }
+.doc-contents button:hover { background: #f1f4f8; color: var(--brand-dark); }
+.doc-contents button:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
+@media (max-width: 960px) {
+  .doc-layout { grid-template-columns: minmax(0, 1fr); }
+  .doc-contents { position: static; order: -1; max-height: 240px; }
+}
 .plain { margin: 0; white-space: pre-wrap; font: 14px/1.7 Consolas, "D2Coding", monospace; }
 .linkout { display: grid; justify-items: center; gap: 14px; padding: 56px 20px; text-align: center; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
 
@@ -242,7 +270,9 @@ progress { width: 100%; height: 8px; margin-top: 14px; accent-color: var(--brand
 .table .attachments { margin-top: 6px; font-size: 13px; }
 .actions { white-space: nowrap; }
 .actions .btn { margin-left: 4px; }
-.admin-section { margin-bottom: 32px; }
+.admin-section { margin-bottom: 32px; scroll-margin-top: 76px; }
+.storage { margin: 0 0 14px; }
+.storage.low { color: var(--danger); font-weight: 700; }
 .admin-section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
 .admin-section-head h2 { font-size: 18px; }
 .table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
@@ -259,6 +289,9 @@ progress { width: 100%; height: 8px; margin-top: 14px; accent-color: var(--brand
   .admin-on .badge { display: none; } /* 「관리」 탭과 로그아웃 버튼으로 구분된다 */
   .table-scroll .table { min-width: 560px; }
   .table-wrap .table { min-width: 940px; }
+  .table-wrap.compact .table { min-width: 480px; }
+  .footer #appInfo { display: block; }
+  .footer #appInfo span:first-child::before { content: none; }
   .list-tools input { flex: 1 1 100%; }
   .md [data-anchor], .md [id] { scroll-margin-top: 116px; }
 }
@@ -288,9 +321,17 @@ input[type="file"]::file-selector-button:hover { background: #f1f4f8; }
 .subtab:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
 .sheet-bar { margin-bottom: 16px; border: 1px dashed var(--line); border-radius: 8px; }
 .sheet-date { margin-top: 10px; }
-.sheet .table th { white-space: nowrap; background: #f8fafc; font-size: 13.5px; color: var(--text); }
-.sheet .table td { min-width: 120px; }
+.view.wide-view { max-width: 1680px; }
+/* 표 안에서만 스크롤해 제목 행과 첫 열(서비스명)이 항상 보이게 한다 */
+.sheet.table-wrap { max-height: calc(100vh - 90px); overflow: auto; }
+.sheet .table { border-collapse: separate; border-spacing: 0; }
+.sheet .table th { position: sticky; top: 0; z-index: 2; white-space: nowrap; background: #f3f6fa; font-size: 13.5px; color: var(--text); }
+.sheet .table td { min-width: 90px; background: var(--surface); }
+.sheet .table tbody tr:hover td { background: #f4f8ff; }
+.sheet .table th:first-child, .sheet .table td:first-child { position: sticky; left: 0; z-index: 1; border-right: 1px solid var(--line); }
+.sheet .table th:first-child { z-index: 3; }
 .sheet .table td:first-child { font-weight: 700; }
+.sheet .cell span { width: max-content; max-width: 420px; }
 .cell { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
 .copy { flex: none; padding: 1px 7px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface); color: var(--muted); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
 .copy:hover, .copy:focus-visible { border-color: var(--brand); color: var(--brand-dark); }

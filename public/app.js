@@ -1,13 +1,14 @@
 'use strict';
 /* Agentic OCR 가이드 센터 - 화면 로직 (빌드 과정 없이 그대로 동작) */
 
-const state = { admin: false, guides: [], links: [], sheets: [], notices: [], maxUploadMb: 200 };
+const state = { app: null, admin: false, previewing: false, guides: [], links: [], sheets: [], notices: [], maxUploadMb: 200 };
 const CATEGORY = { user: '사용자 가이드', dev: '개발자 가이드' };
 const TABS = [
   ['user', '사용자 가이드'],
   ['dev', '개발자 가이드'],
   ['notices', '공지사항'],
   ['links', '관련 사이트'],
+  ['settings', '설정값'],
 ];
 
 // 서버 없이 여는 미리보기 HTML 에서는 mock-api.js 가 서버 역할을 대신한다
@@ -98,7 +99,8 @@ const fmtDate = (iso) => {
 const fmtSize = (n) => {
   if (n < 1024) return n + ' B';
   if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
-  return (n / 1024 / 1024).toFixed(1) + ' MB';
+  if (n < 1024 ** 3) return (n / 1024 / 1024).toFixed(1) + ' MB';
+  return (n / 1024 ** 3).toFixed(1) + ' GB';
 };
 // datetime-local 입력값 <-> ISO
 const toLocalInput = (iso) => {
@@ -360,9 +362,82 @@ const field = (label, control, hint, required) => h('label', { class: 'field' },
 const defs = (rows) => h('dl', { class: 'defs' }, rows.filter(Boolean).map(([k, v]) => [h('dt', {}, k), h('dd', {}, v)]));
 
 // ------------------------------------------------------------ 데이터 로드
+let loadSeq = 0;
+let loadedAt = 0;
+const fetchState = () => api('GET', '/api/bootstrap' + (sessionStorage.getItem(VIEW_KEY) === 'user' ? '?view=user' : ''));
+
+// 화면 맨 아래: 버전과 최종 배포일
+function drawAppInfo() {
+  const { version, deployedAt, builtAt } = state.app || {};
+  if (!version) return;
+  const date = deployedAt || builtAt;
+  const parts = [h('span', {}, 'v' + version), date && h('span', { title: builtAt ? `빌드 ${fmtDate(builtAt)}` : null }, `${deployedAt ? '최종 배포' : '빌드'} ${fmtDate(date)}`)];
+  document.getElementById('appInfo').replaceChildren(...parts.filter(Boolean));
+}
+
 async function load() {
-  Object.assign(state, await api('GET', '/api/bootstrap'));
+  loadSeq++;
+  Object.assign(state, await fetchState());
+  loadedAt = Date.now();
+  if (!state.previewing) sessionStorage.removeItem(VIEW_KEY); // 로그인이 풀렸으면 평소 사용자 화면으로
   render(true);
+}
+
+// 화면을 켜 둔 채로 있어도 최신 내용을 보게 한다 (이전 버전 파일은 새 버전이 게시되면 열리지 않는다).
+// 보고 있는 내용이 바뀐 경우에만 다시 그려서, 읽던 위치나 PDF 화면이 이유 없이 초기화되지 않게 한다.
+const openGuide = () => {
+  const r = currentRoute();
+  return r.name === 'guide' ? state.guides.find((g) => g.id === r.id) : null;
+};
+const screenKey = () => {
+  const g = openGuide();
+  return JSON.stringify(g ? [state.admin, g] : [state.admin, state.guides, state.links, state.sheets, state.notices]);
+};
+async function refresh(minAge) {
+  if (document.hidden || modals.length || !loadedAt || Date.now() - loadedAt < minAge) return;
+  loadedAt = Date.now();
+  const seq = loadSeq;
+  const data = await fetchState().catch(() => null); // 잠깐 끊긴 것이면 다음 기회에 다시 확인한다
+  if (!data || seq !== loadSeq || modals.length) return;
+  const before = { key: screenKey(), admin: state.admin || state.previewing, guide: openGuide() };
+  Object.assign(state, data);
+  drawAppInfo();
+  if (!state.previewing) sessionStorage.removeItem(VIEW_KEY);
+  if (screenKey() !== before.key || before.admin !== (state.admin || state.previewing)) {
+    const el = document.activeElement;
+    const caret = el && el.matches('#view input[type=search]') ? el.selectionStart : null;
+    render(true);
+    const search = caret === null ? null : document.querySelector('#view input[type=search]');
+    if (search) {
+      search.focus();
+      search.setSelectionRange(caret, caret);
+    }
+    const now = openGuide();
+    if (before.admin && !state.admin && !state.previewing) toast('관리자 로그인이 만료되었습니다. 다시 로그인하세요.');
+    else if (before.guide && now && before.guide.current && now.current && before.guide.current.id !== now.current.id) toast(`「${now.title}」이(가) ${now.current.version} 버전으로 바뀌어 새 내용을 표시합니다.`);
+  }
+  if (!state.admin) showPopups(true);
+}
+
+// 관리자가 로그인한 채로 일반 사용자 화면을 확인한다. 새로고침해도 유지되고, 이 브라우저 탭에만 적용된다.
+const VIEW_KEY = 'aocr-view';
+let adminHash = ''; // 돌아올 때 다시 열 관리자 화면
+async function viewAsUser(on) {
+  await run(null, async () => {
+    if (on) sessionStorage.setItem(VIEW_KEY, 'user');
+    else sessionStorage.removeItem(VIEW_KEY);
+    if (on && currentRoute().name === 'admin') {
+      adminHash = location.hash;
+      history.replaceState(null, '', '#/user');
+    } else if (on) adminHash = '';
+    else if (adminHash) history.replaceState(null, '', adminHash);
+    await load();
+    window.scrollTo(0, 0);
+    if (on) {
+      toast('일반 사용자에게 보이는 화면입니다. 오른쪽 위 버튼으로 돌아갈 수 있습니다.');
+      showPopups();
+    }
+  });
 }
 
 // ------------------------------------------------------------ 라우팅/렌더
@@ -373,20 +448,22 @@ function currentRoute() {
 
 // keepScroll: 저장·삭제 뒤 다시 그릴 때는 보던 위치를 유지하고, 화면을 옮길 때만 맨 위로 간다
 function render(keepScroll) {
+  drawAppInfo();
   const scroll = keepScroll ? window.scrollY : 0;
   const r = currentRoute();
   const guide = r.name === 'guide' ? state.guides.find((g) => g.id === r.id) : null;
   const activeTab = guide ? guide.category : r.name;
-  // 설정값은 공개된 탭이 있을 때만 일반 사용자에게 보인다
-  const menu = [...TABS, (state.admin || state.sheets.length > 0) && ['settings', '설정값'], state.admin && ['admin', '관리']].filter(Boolean);
+  const menu = [...TABS, state.admin && ['admin', '관리']].filter(Boolean);
 
   document.getElementById('tabs').replaceChildren(
     ...menu.map(([key, label]) => h('a', { href: '#/' + key, class: 'tab' + (key === activeTab ? ' active' : ''), 'aria-current': key === activeTab ? 'page' : null }, label))
   );
   document.getElementById('adminArea').replaceChildren(
     h('button', { class: 'btn small ghost', onclick: helpDialog }, '도움말'),
-    state.admin
-      ? h('div', { class: 'admin-on' }, h('span', { class: 'badge admin' }, '관리자 모드'), h('button', { class: 'btn small', onclick: logout }, '로그아웃'))
+    state.previewing
+      ? h('div', { class: 'admin-on' }, h('span', { class: 'badge version' }, '사용자 화면 보는 중'), h('button', { class: 'btn small primary', onclick: () => viewAsUser(false) }, '관리자 모드로 돌아가기'))
+      : state.admin
+      ? h('div', { class: 'admin-on' }, h('span', { class: 'badge admin' }, '관리자 모드'), h('button', { class: 'btn small', onclick: () => viewAsUser(true) }, '사용자 화면 보기'), h('button', { class: 'btn small', onclick: logout }, '로그아웃'))
       : h('button', { class: 'btn small ghost', onclick: () => loginDialog() }, '관리자')
   );
 
@@ -396,8 +473,9 @@ function render(keepScroll) {
   else if (r.name === 'notices') content = noticesPage();
   else if (r.name === 'links') content = linksPage();
   else if (r.name === 'settings') content = settingsPage(r.id);
-  else if (r.name === 'admin') content = state.admin ? adminPage() : emptyBox('관리자 전용 화면입니다.', '오른쪽 위 「관리자」로 로그인하세요.');
+  else if (r.name === 'admin') content = state.admin ? adminPage(r.id) : emptyBox('관리자 전용 화면입니다.', '오른쪽 위 「관리자」로 로그인하세요.');
   else content = guideList(r.name === 'dev' ? 'dev' : 'user');
+  view.classList.toggle('wide-view', r.name === 'settings'); // 열이 많은 표는 화면을 넓게 쓴다
   view.replaceChildren(content);
   window.scrollTo(0, scroll);
 
@@ -407,6 +485,9 @@ function render(keepScroll) {
   const tabName = menu.find(([key]) => key === activeTab);
   document.title = [guide ? guide.title : tabName && tabName[1], SITE_TITLE].filter(Boolean).join(' · ');
 }
+
+// 최근 7일 안에 올라온 것 표시
+const newBadge = (iso) => iso && Date.now() - Date.parse(iso) < 7 * 24 * 60 * 60 * 1000 && h('span', { class: 'badge new', title: '최근 7일 안에 올라왔습니다' }, 'NEW');
 
 const emptyBox = (title, desc) => h('div', { class: 'empty' }, h('strong', {}, title), desc && h('p', {}, desc));
 
@@ -487,7 +568,7 @@ function guideCard(g) {
     h(
       'a',
       { class: 'card-main', href: '#/guide/' + g.id },
-      h('div', { class: 'card-top' }, h('h2', {}, g.title), g.hidden && h('span', { class: 'badge' }, '비공개'), cur ? h('span', { class: 'badge version' }, cur.version) : h('span', { class: 'badge warn' }, '미게시')),
+      h('div', { class: 'card-top' }, h('h2', {}, g.title), newBadge(cur && cur.createdAt), g.hidden && h('span', { class: 'badge' }, '비공개'), cur ? h('span', { class: 'badge version' }, cur.version) : h('span', { class: 'badge warn' }, '미게시')),
       g.description && h('p', { class: 'card-desc' }, g.description),
       h('div', { class: 'card-meta' }, cur ? `${cur.type === 'url' ? '외부 링크' : cur.file ? cur.file.name : ''}${cur.attachments.length ? ` · 붙임 ${cur.attachments.length}개` : ''} · ${fmtDate(cur.createdAt)} 게시` : '업로드된 버전이 없어 일반 사용자에게 보이지 않습니다.')
     ),
@@ -524,13 +605,27 @@ function guideDetail(g) {
         cur.file && h('span', {}, `${cur.file.name} (${fmtSize(cur.file.size)})`),
         zipLink(g, cur, 'primary'),
         cur.file && h('a', { class: 'btn small', href: fileUrl(cur.file, true), download: dlName(cur.file) }, cur.attachments.length ? '본문만 다운로드' : '다운로드'),
-        cur.file && fileKind(cur.file) === 'pdf' && h('a', { class: 'btn small', href: fileUrl(cur.file), target: '_blank', rel: 'noopener' }, '새 창에서 열기')
+        cur.file && fileKind(cur.file) === 'pdf' && h('a', { class: 'btn small', href: fileUrl(cur.file), target: '_blank', rel: 'noopener' }, '새 창에서 열기'),
+        !MOCK && h('button', { class: 'btn small', type: 'button', title: '이 가이드의 주소를 복사해 메신저나 메일로 알려줄 수 있습니다', onclick: () => copyText(location.href) }, '주소 복사')
       ),
     cur && cur.note && h('div', { class: 'note' }, h('b', {}, '이번 버전 변경 내용'), h('p', {}, cur.note)),
     cur && cur.attachments.length > 0 && h('div', { class: 'attach-box' }, h('b', {}, `붙임 파일 (${cur.attachments.length})`), attachmentList(cur.attachments)),
     state.admin && guideAdminBar(g)
   );
   return h('section', {}, head, h('div', { class: 'viewer' }, cur ? guideBody(cur) : emptyBox('게시된 버전이 없습니다.', '새 버전을 업로드하면 표시됩니다.')));
+}
+
+// 긴 문서 옆에 붙는 목차. 제목이 3개 이상일 때만 만든다
+function docContents(content) {
+  const heads = [...content.querySelectorAll('h1, h2, h3')].filter((el) => el.textContent.trim());
+  if (heads.length < 3) return null;
+  const top = Math.min(...heads.map((el) => Number(el.tagName[1])));
+  return h(
+    'nav',
+    { class: 'doc-contents', 'aria-label': '문서 목차' },
+    h('b', {}, '목차'),
+    h('ul', {}, heads.map((el) => h('li', { class: 'level-' + (Number(el.tagName[1]) - top) }, h('button', { type: 'button', onclick: () => el.scrollIntoView() }, el.textContent.trim()))))
+  );
 }
 
 function guideBody(v) {
@@ -550,12 +645,21 @@ function guideBody(v) {
   if (kind === 'img') return h('img', { class: 'guide-img', src: fileUrl(f), alt: f.name });
   if (kind === 'md' || kind === 'txt') {
     const box = h('div', { class: 'doc' }, h('p', { class: 'muted' }, '불러오는 중…'));
+    const layout = h('div', {}, box);
     fetch(fileUrl(f), { credentials: 'same-origin' })
       .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error('문서를 불러오지 못했습니다.'))))
       .then(decodeText)
-      .then((text) => box.replaceChildren(kind === 'md' ? markdown(text, v.attachments) : h('pre', { class: 'plain' }, text)))
-      .catch((err) => box.replaceChildren(emptyBox(err.message)));
-    return box;
+      .then((text) => {
+        const content = kind === 'md' ? markdown(text, v.attachments) : h('pre', { class: 'plain' }, text);
+        box.replaceChildren(content);
+        const contents = kind === 'md' && docContents(content);
+        if (contents) {
+          layout.className = 'doc-layout';
+          layout.append(contents);
+        }
+      })
+      .catch((err) => box.replaceChildren(emptyBox(err.message, '새로고침(F5)한 뒤에도 같으면 관리자에게 알려 주세요.')));
+    return layout;
   }
   return h(
     'div',
@@ -595,10 +699,11 @@ function guideForm(g, category) {
   });
 }
 
+const TRASH_NOTE = '30일 안에는 「관리」 → 「휴지통」에서 복원할 수 있습니다.';
 async function deleteGuide(g) {
   const ok = await confirmDialog({
     title: '가이드 삭제',
-    body: `「${g.title}」 가이드와 모든 버전(${g.versionCount || 0}개)의 본문·붙임 파일이 삭제됩니다. 되돌릴 수 없습니다.`,
+    body: `「${g.title}」 가이드와 모든 버전(${g.versionCount || 0}개)의 본문·붙임 파일을 삭제합니다. ${TRASH_NOTE}`,
     okLabel: '삭제',
     danger: true,
   });
@@ -831,6 +936,7 @@ async function historyDialog(g) {
   const logLine = (e) => {
     if (e.action === 'rollback') return `되돌림: ${e.from || '-'} → ${e.version}`;
     if (e.action === 'replace') return `본문 교체: ${e.version}`;
+    if (e.action === 'restore') return `휴지통에서 복원: ${e.version}`;
     if (e.action === 'delete') return `삭제: ${e.version}${e.from ? ` (현재 버전 → ${e.from})` : ''}`;
     return `게시: ${e.from ? e.from + ' → ' : ''}${e.version}`;
   };
@@ -894,7 +1000,7 @@ async function historyDialog(g) {
     if (v.id === data.currentVersionId) effect = next ? `현재 게시 중인 버전이므로, 삭제하면 사용자 화면에는 ${next.version} 버전이 표시됩니다.` : '마지막 버전이므로, 삭제하면 이 가이드는 사용자 화면에서 사라집니다.';
     const ok = await confirmDialog({
       title: '버전 삭제',
-      body: `${v.version} 버전을 삭제합니다. 본문${v.attachments.length ? `과 붙임 파일 ${v.attachments.length}개` : ''}도 함께 삭제되며 되돌릴 수 없습니다. ${effect}`,
+      body: `${v.version} 버전을 삭제합니다. 본문${v.attachments.length ? `과 붙임 파일 ${v.attachments.length}개` : ''}도 함께 삭제됩니다. ${effect} ${TRASH_NOTE}`,
       okLabel: `${v.version} 삭제`,
       danger: true,
     });
@@ -975,10 +1081,11 @@ function versionEditForm(g, v, onSaved) {
 }
 
 // ------------------------------------------------------------ 관리 화면 (관리자 전용)
-// 같은 목록(peers) 안에서 한 칸 위·아래로 옮긴다
+// 같은 목록(peers) 안에서 한 칸 위·아래로, 또는 맨 앞으로('first') 옮긴다
 async function moveItem(kind, item, peers, step) {
-  const other = peers[peers.indexOf(item) + step];
-  const ids = state[kind].map((x) => (x === item ? other.id : x === other ? item.id : x.id));
+  const order = peers.filter((x) => x !== item);
+  order.splice(step === 'first' ? 0 : peers.indexOf(item) + step, 0, item);
+  const ids = state[kind].map((x) => (peers.includes(x) ? order.shift().id : x.id));
   await run(null, async () => {
     await api('PUT', '/api/admin/order', { kind, ids });
     await load();
@@ -989,10 +1096,10 @@ async function moveItem(kind, item, peers, step) {
   });
 }
 
-function moveButtons(kind, item, peers) {
+function moveButtons(kind, item, peers, locked) {
   const i = peers.indexOf(item);
-  const btn = (step, icon, label, disabled) => h('button', { class: 'btn small move', type: 'button', disabled, 'data-move': `${item.id}:${step}`, 'aria-label': `${item.title} ${label}`, title: label, onclick: () => moveItem(kind, item, peers, step) }, icon);
-  return h('td', { class: 'moves' }, btn(-1, '▲', '위로', i === 0), btn(1, '▼', '아래로', i === peers.length - 1));
+  const btn = (step, icon, label, disabled) => h('button', { class: 'btn small move', type: 'button', disabled: disabled || locked, 'data-move': `${item.id}:${step}`, 'aria-label': `${item.title} ${label}`, title: locked ? '검색 중에는 순서를 바꿀 수 없습니다' : label, onclick: () => moveItem(kind, item, peers, step) }, icon);
+  return h('td', { class: 'moves' }, btn('first', '처음', '첫 번째로', i === 0), btn(-1, '▲', '위로', i === 0), btn(1, '▼', '아래로', i === peers.length - 1));
 }
 
 // 비밀번호 입력칸들을 함께 보이거나 가리는 선택란
@@ -1036,7 +1143,314 @@ function passwordForm() {
   });
 }
 
-function adminPage() {
+// 저장 공간 안내. 확인하지 못하면 아무것도 표시하지 않는다
+let storage = { at: 0 };
+function storageInfo() {
+  const el = h('p', { class: 'muted storage', role: 'status' });
+  if (MOCK) return el;
+  if (Date.now() - storage.at > 30000) storage = { at: Date.now(), data: api('GET', '/api/admin/storage').catch(() => null) };
+  storage.data.then((s) => {
+    if (!s || !s.total) return;
+    const low = s.free / s.total < 0.1;
+    el.classList.toggle('low', low);
+    el.textContent = `올린 파일 ${s.files}개 (${fmtSize(s.used)}) · 저장 공간 ${fmtSize(s.total)} 중 ${fmtSize(s.free)} 남음${low ? ' — 공간이 부족합니다. 휴지통을 비우거나 운영 담당자에게 늘려 달라고 요청하세요.' : ''}`;
+  });
+  return el;
+}
+
+// 공지를 날짜 입력 없이 바로 내리거나 다시 올린다
+async function endNotice(btn, n, end) {
+  await run(btn, async () => {
+    await api('PUT', '/api/admin/notices/' + n.id, { title: n.title, body: n.body, popup: n.popup, startAt: n.startAt, endAt: end ? 'now' : null, attachments: n.attachments.map((f) => f.id) });
+    await load();
+    toast(end ? '공지를 내렸습니다. 「다시 게시」로 되돌릴 수 있습니다.' : '공지를 다시 게시했습니다. 직접 내릴 때까지 계속 보입니다.');
+  });
+}
+const noticeButtons = (n) => [
+  n.status === 'active' && h('button', { class: 'btn small', onclick: (e) => endNotice(e.currentTarget, n, true) }, '게시 종료'),
+  n.status === 'ended' && h('button', { class: 'btn small', onclick: (e) => endNotice(e.currentTarget, n, false) }, '다시 게시'),
+  h('button', { class: 'btn small', onclick: () => noticeForm(n) }, '수정'),
+  h('button', { class: 'btn small danger-text', onclick: () => deleteItem('notices', n, '공지') }, '삭제'),
+];
+
+// ------------------------------------------------------------ 휴지통 · 백업 · 작업 기록 (관리 탭)
+// 서버에서 따로 받아 그리는 화면. 다시 그릴 때는 직전 내용을 먼저 보여 깜빡임과 스크롤 이동을 막는다
+const lazyCache = {};
+function lazyBox(url, draw) {
+  const box = h('div', {}, h('p', { class: 'muted', role: 'status' }, '불러오는 중…'));
+  const show = (data) => box.replaceChildren(...[draw(data)].flat().filter(Boolean));
+  const fetchIt = () =>
+    api('GET', url).then(
+      (data) => show((lazyCache[url] = data)),
+      (err) => err.handled || box.replaceChildren(emptyBox('불러오지 못했습니다.', err.message), h('p', { class: 'retry' }, h('button', { class: 'btn', onclick: fetchIt }, '다시 시도')))
+    );
+  if (lazyCache[url]) show(lazyCache[url]);
+  fetchIt();
+  return box;
+}
+const headRow = (labels) => h('thead', {}, h('tr', {}, labels.map((t) => h('th', { class: t === '작업' ? 'right' : null, scope: 'col' }, t))));
+const adminTable = (labels, rows) => h('div', { class: 'table-wrap' + (labels.length < 5 ? ' compact' : '') }, h('table', { class: 'table' }, headRow(labels), h('tbody', {}, rows)));
+const adminBlock = (title, count, button, ...content) => h('div', { class: 'admin-section' }, h('div', { class: 'admin-section-head' }, h('h2', {}, title, count !== null && h('span', { class: 'muted' }, ` ${count}건`)), button), content);
+
+const DELETED_KIND = { guide: '가이드', version: '가이드 버전', notice: '공지', link: '관련 사이트', sheet: '설정값 탭' };
+function trashPanel() {
+  return lazyBox('/api/admin/trash', ({ items, keepDays }) => {
+    const restore = async (t, btn) => {
+      const effect = t.kind === 'version' ? '「버전 관리」 목록으로 돌아갑니다. 게시 중인 버전이 있으면 그대로 유지됩니다.' : '삭제하기 전 설정대로 돌아갑니다. 공개 중이던 항목은 사용자에게 바로 다시 보입니다.';
+      if (!(await confirmDialog({ title: '복원', body: `「${t.title}」 을(를) 복원합니다. ${effect}`, okLabel: '복원' }))) return;
+      await run(btn, async () => {
+        await api('POST', `/api/admin/trash/${t.id}/restore`);
+        await load();
+        toast('복원했습니다.');
+      });
+    };
+    const purge = async (t, btn) => {
+      const body = t ? `「${t.title}」 을(를) 완전히 지웁니다. 되돌릴 수 없습니다.` : `휴지통에 있는 ${items.length}건을 모두 완전히 지웁니다. 되돌릴 수 없습니다.`;
+      if (!(await confirmDialog({ title: t ? '영구 삭제' : '휴지통 비우기', body, okLabel: t ? '영구 삭제' : '모두 지우기', danger: true }))) return;
+      await run(btn, async () => {
+        await api('DELETE', '/api/admin/trash' + (t ? '/' + t.id : ''));
+        await load();
+        toast('완전히 지웠습니다.');
+      });
+    };
+    const daysLeft = (t) => Math.max(0, Math.ceil((Date.parse(t.expiresAt) - Date.now()) / 86400000));
+    const rows = items.map((t) =>
+      h(
+        'tr',
+        {},
+        h('td', { class: 'nowrap' }, DELETED_KIND[t.kind]),
+        h('td', {}, t.title),
+        h('td', { class: 'nowrap' }, t.size ? fmtSize(t.size) : '-'),
+        h('td', { class: 'nowrap' }, fmtDate(t.at)),
+        h('td', { class: 'nowrap' }, `${daysLeft(t)}일`),
+        h('td', { class: 'right actions' }, h('button', { class: 'btn small', onclick: (e) => restore(t, e.currentTarget) }, '복원'), h('button', { class: 'btn small danger-text', onclick: (e) => purge(t, e.currentTarget) }, '영구 삭제'))
+      )
+    );
+    return adminBlock(
+      '휴지통',
+      items.length,
+      items.length > 0 && h('button', { class: 'btn small danger-text', onclick: (e) => purge(null, e.currentTarget) }, '휴지통 비우기'),
+      h('p', { class: 'muted block-hint' }, `삭제한 항목은 ${keepDays}일 동안 보관한 뒤 자동으로 지워집니다.`),
+      rows.length ? adminTable(['종류', '이름', '파일 크기', '삭제한 때', '남은 기간', '작업'], rows) : emptyBox('휴지통이 비어 있습니다.')
+    );
+  });
+}
+
+function auditPanel() {
+  let query = '';
+  let shown = 100;
+  return lazyBox('/api/admin/audit', ({ items, total }) => {
+    const box = h('div', {});
+    const count = h('span', { class: 'muted', role: 'status' });
+    const cells = (e) => [fmtDate(e.at), e.action, e.target, e.detail, e.ip];
+    const draw = () => {
+      const words = query.normalize('NFC').toLowerCase().split(/\s+/).filter(Boolean);
+      const list = items.filter((e) => words.every((w) => cells(e).join('\n').normalize('NFC').toLowerCase().includes(w)));
+      count.textContent = words.length ? `검색 결과 ${list.length}건` : total > items.length ? `전체 ${total}건 중 최근 ${items.length}건` : `전체 ${total}건`;
+      const rows = list.slice(0, shown).map((e) => h('tr', {}, cells(e).map((v, i) => h('td', { class: i === 2 || i === 3 ? null : 'nowrap' }, v || '-'))));
+      box.replaceChildren(
+        ...[
+          rows.length ? adminTable(['시각', '한 일', '대상', '내용', '접속 IP'], rows) : emptyBox(words.length ? '검색 결과가 없습니다.' : '아직 기록이 없습니다.'),
+          list.length > shown && h('p', { class: 'retry' }, h('button', { class: 'btn', onclick: () => ((shown += 200), draw()) }, `더 보기 (${list.length - shown}건 남음)`)),
+        ].filter(Boolean)
+      );
+    };
+    const search = h('input', { type: 'search', placeholder: '한 일, 대상, IP 검색', 'aria-label': '작업 기록 검색', value: query, oninput: () => ((query = search.value), (shown = 100), draw()) });
+    const csv = (e) =>
+      run(e.currentTarget, async () => {
+        const all = await api('GET', '/api/admin/audit?all=1');
+        downloadCsv({ title: '작업 기록', columns: ['시각', '한 일', '대상', '내용', '접속 IP'] }, all.items.map((x) => cells(x).map((v) => v || '')));
+      });
+    draw();
+    return adminBlock('작업 기록', null, null, h('p', { class: 'muted block-hint' }, '비밀번호를 함께 쓰므로 사람이 아니라 접속 IP로 구분합니다.'), h('div', { class: 'list-tools' }, search, count, h('button', { class: 'btn small', type: 'button', onclick: csv }, '엑셀용 파일(CSV) 받기')), box);
+  });
+}
+
+const missingNote = (n) => (n ? ` 다만 첨부파일 ${n}개는 남아 있지 않아 열리지 않습니다.` : '');
+function backupPanel() {
+  return lazyBox('/api/admin/backups', (b) => {
+    const old = !b.lastBackupAt || Date.now() - Date.parse(b.lastBackupAt) > 30 * 86400000;
+    const download = (e) =>
+      run(e.currentTarget, async () => {
+        await api('GET', '/api/admin/backups'); // 로그인이 풀렸으면 여기서 로그인 창이 뜬다
+        h('a', { href: '/api/admin/backup', download: '' }).click();
+        toast('백업 파일을 만들어 내려받습니다. 끝날 때까지 브라우저를 닫지 마세요.');
+      });
+    const restore = async (s, btn) => {
+      const ok = await confirmDialog({
+        title: '보관본으로 복원',
+        body: `가이드·공지·관련 사이트·설정값이 모두 ${fmtDate(s.at)} 상태로 바뀝니다. 그 뒤에 바꾼 내용은 사라집니다. 지금 내용은 「복원 직전」 보관본으로 남겨 두므로 다시 되돌릴 수 있습니다.`,
+        okLabel: '이 시점으로 복원',
+        danger: true,
+      });
+      if (!ok) return;
+      await run(btn, async () => {
+        const { missing } = await api('POST', `/api/admin/backups/${s.name}/restore`);
+        await load();
+        toast('복원했습니다.' + missingNote(missing));
+      });
+    };
+    const rows = b.snapshots.map((s) =>
+      h(
+        'tr',
+        {},
+        h('td', { class: 'nowrap' }, fmtDate(s.at)),
+        h('td', { class: 'nowrap' }, s.kind === 'daily' ? '매일 자동' : h('span', { class: 'badge warn' }, '복원 직전')),
+        h('td', { class: 'nowrap' }, fmtSize(s.size)),
+        h('td', { class: 'right actions' }, h('button', { class: 'btn small', onclick: (e) => restore(s, e.currentTarget) }, '이 시점으로 복원'))
+      )
+    );
+    const deploys = b.deploys.map((d, i) => h('tr', {}, h('td', { class: 'nowrap' }, h('span', {}, 'v' + d.version), i === 0 && h('span', { class: 'badge ok' }, '현재')), h('td', { class: 'nowrap' }, fmtDate(d.at)), h('td', { class: 'nowrap' }, d.builtAt ? fmtDate(d.builtAt) : '-')));
+    return [
+      adminBlock(
+        '전체 백업',
+        null,
+        null,
+        h(
+          'div',
+          { class: 'panel' },
+          h('p', {}, '모든 내용과 첨부파일을 파일 하나(.tar)로 받습니다. 서버 저장소가 고장 나도 복구할 수 있도록 정기적으로 받아 다른 곳에 보관하세요.'),
+          h('p', { class: 'muted' }, `첨부파일 ${b.files}개 (${fmtSize(b.size)}) · 마지막으로 받은 때: ${b.lastBackupAt ? fmtDate(b.lastBackupAt) : '없음'}`, old && !MOCK && h('span', { class: 'badge warn' }, '백업 필요')),
+          h('div', { class: 'panel-actions' }, h('button', { class: 'btn primary', disabled: !!MOCK, onclick: download }, '전체 백업 받기'), h('button', { class: 'btn', disabled: !!MOCK, onclick: restoreDialog }, '백업 파일로 복원'))
+        )
+      ),
+      adminBlock(
+        '자동 보관',
+        b.snapshots.length,
+        null,
+        h('p', { class: 'muted block-hint' }, `하루 한 번 내용을 자동으로 남기고 최근 ${b.keepDays}일치를 보관합니다. 잘못 수정했을 때 쓰는 용도이며, 서버와 같은 저장소에 있으므로 전체 백업을 대신하지는 않습니다.`),
+        rows.length ? adminTable(['보관한 때', '구분', '크기', '작업'], rows) : emptyBox('아직 보관본이 없습니다.', MOCK ? '미리보기 모드에서는 백업을 지원하지 않습니다.' : '')
+      ),
+      deploys.length > 0 && adminBlock('배포 이력', deploys.length, null, adminTable(['버전', '배포한 때', '빌드한 때'], deploys)),
+    ];
+  });
+}
+
+// 서버 앞단의 업로드 제한에 걸리지 않도록 나누어 올린다
+async function uploadBackup(file, onProgress) {
+  const step = Math.min(32, state.maxUploadMb) * 1024 * 1024;
+  let id = '';
+  for (let offset = 0; offset < file.size; offset += step) {
+    const res = await fetch(`/api/admin/restore/upload?offset=${offset}&id=${id}`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file.slice(offset, offset + step), credentials: 'same-origin' }).catch(() => {
+      throw new Error('업로드 중 연결이 끊어졌습니다. 다시 시도하세요.');
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(failMessage(res.status, data, '업로드에 실패했습니다.'));
+      if (res.status === 401) {
+        err.handled = true;
+        sessionExpired();
+      }
+      throw err;
+    }
+    id = data.id;
+    onProgress(Math.min(1, (offset + step) / file.size));
+  }
+  return id;
+}
+
+function restoreDialog() {
+  const input = h('input', { type: 'file', accept: '.tar' });
+  const bar = h('progress', { max: 1, value: 0, hidden: true, 'aria-label': '업로드 진행률' });
+  const m = openModal({
+    title: '백업 파일로 복원',
+    body: h('form', { class: 'form', onsubmit: (e) => e.preventDefault() }, field('백업 파일', input, '「전체 백업 받기」로 내려받은 .tar 파일을 고르세요. 다음 단계에서 내용을 확인한 뒤 복원합니다.', true), bar),
+    actions: [
+      { label: '취소', onclick: () => void m.cancel() },
+      {
+        label: '올리고 내용 확인',
+        kind: 'primary',
+        onclick: (btn) =>
+          run(btn, async () => {
+            const file = input.files[0];
+            if (!file) throw new Error('백업 파일을 선택하세요.');
+            if (!file.size) throw new Error('빈 파일입니다.');
+            bar.hidden = false;
+            try {
+              const id = await uploadBackup(file, (p) => (bar.value = p));
+              const info = await api('GET', '/api/admin/restore/' + id);
+              const ok = await confirmDialog({
+                title: '이 백업으로 복원할까요?',
+                body: [
+                  defs([
+                    ['백업한 때', info.createdAt ? fmtDate(info.createdAt) : '알 수 없음'],
+                    ['내용', `가이드 ${info.guides}개, 공지 ${info.notices}개, 관련 사이트 ${info.links}개, 설정값 탭 ${info.sheets}개`],
+                    ['첨부파일', `${info.files}개`],
+                  ]),
+                  h('p', {}, '지금 사이트의 내용이 모두 이 백업으로 바뀝니다. 지금 내용은 「복원 직전」 보관본으로 남겨 둡니다. 관리자 비밀번호는 바뀌지 않습니다.'),
+                ],
+                okLabel: '복원',
+                danger: true,
+              });
+              if (!ok) return void (await api('DELETE', '/api/admin/restore/' + id));
+              const { missing } = await api('POST', `/api/admin/restore/${id}/apply`);
+              m.close();
+              await load();
+              toast('복원했습니다.' + missingNote(missing));
+            } finally {
+              bar.hidden = true;
+            }
+          }),
+      },
+    ],
+  });
+}
+
+const ADMIN_TABS = [
+  ['', '게시물'],
+  ['trash', '휴지통'],
+  ['backup', '백업·배포'],
+  ['log', '작업 기록'],
+];
+let adminQuery = '';
+function adminPage(tab = '') {
+  const active = ADMIN_TABS.some(([key]) => key === tab) ? tab : '';
+  const panel = { trash: trashPanel, backup: backupPanel, log: auditPanel }[active] || contentPanel;
+  return h(
+    'section',
+    {},
+    pageHead('관리', '가이드·공지·관련 사이트를 관리하고, 백업과 작업 기록을 확인합니다.', h('button', { class: 'btn', onclick: passwordForm }, '비밀번호 변경')),
+    h(
+      'nav',
+      { class: 'subtabs', 'aria-label': '관리 메뉴' },
+      ADMIN_TABS.map(([key, label]) => h('a', { href: '#/admin' + (key && '/' + key), class: 'subtab' + (key === active ? ' active' : ''), 'aria-current': key === active ? 'page' : null }, label))
+    ),
+    panel()
+  );
+}
+
+function contentPanel() {
+  const results = h('div', {});
+  const draw = () => results.replaceChildren(...adminSections());
+  const search = h('input', {
+    type: 'search',
+    placeholder: '제목, 파일명, 주소 검색',
+    'aria-label': '관리 목록 검색',
+    value: adminQuery,
+    oninput: () => {
+      adminQuery = search.value;
+      draw();
+    },
+  });
+  draw();
+  const jump = (label, i) => h('button', { class: 'btn small', type: 'button', onclick: () => results.children[i].scrollIntoView() }, label);
+  return h(
+    'div',
+    {},
+    storageInfo(),
+    h('div', { class: 'list-tools' }, search, h('span', { class: 'muted' }, '바로 가기'), jump(`가이드 ${state.guides.length}`, 0), jump(`공지 ${state.notices.length}`, 1), jump(`관련 사이트 ${state.links.length}`, 2)),
+    results
+  );
+}
+
+function adminSections() {
+  const words = adminQuery.normalize('NFC').toLowerCase().split(/\s+/).filter(Boolean);
+  const searching = words.length > 0;
+  const match = (...texts) => {
+    const text = texts.join(' ').normalize('NFC').toLowerCase();
+    return words.every((w) => text.includes(w));
+  };
+  const fileNames = (v) => (v ? [v.file, ...v.attachments].filter(Boolean).map((f) => f.name) : []);
   const section = (title, addLabel, onAdd, headers, rows, emptyText) =>
     h(
       'div',
@@ -1044,15 +1458,15 @@ function adminPage() {
       h('div', { class: 'admin-section-head' }, h('h2', {}, title, h('span', { class: 'muted' }, ` ${rows.length}건`)), h('button', { class: 'btn small primary', onclick: onAdd }, addLabel)),
       rows.length
         ? h('div', { class: 'table-wrap' }, h('table', { class: 'table' }, h('thead', {}, h('tr', {}, headers.map((t) => h('th', { class: t === '작업' ? 'right' : null }, t)))), h('tbody', {}, rows)))
-        : emptyBox(emptyText)
+        : emptyBox(searching ? '검색 결과가 없습니다.' : emptyText)
     );
   const byCategory = Object.keys(CATEGORY).map((c) => state.guides.filter((g) => g.category === c));
-  const guideRows = byCategory.flat().map((g) => {
+  const guideRows = byCategory.flat().filter((g) => match(g.title, g.description, ...fileNames(g.current))).map((g) => {
     const cur = g.current;
     return h(
       'tr',
       {},
-      moveButtons('guides', g, byCategory.find((list) => list.includes(g))),
+      moveButtons('guides', g, byCategory.find((list) => list.includes(g)), searching),
       h('td', { class: 'nowrap' }, CATEGORY[g.category]),
       h('td', {}, h('a', { href: '#/guide/' + g.id }, g.title)),
       h('td', {}, cur ? h('span', { class: 'badge version' }, cur.version) : h('span', { class: 'badge warn' }, '미게시'), g.hidden && h('span', { class: 'badge' }, '비공개')),
@@ -1068,7 +1482,7 @@ function adminPage() {
       )
     );
   });
-  const noticeRows = state.notices.map((n) =>
+  const noticeRows = state.notices.filter((n) => match(n.title, ...n.attachments.map((f) => f.name))).map((n) =>
     h(
       'tr',
       {},
@@ -1076,27 +1490,24 @@ function adminPage() {
       h('td', {}, h('span', { class: 'badge ' + STATUS[n.status][1] }, STATUS[n.status][0]), n.popup && h('span', { class: 'badge' }, '팝업')),
       h('td', {}, period(n)),
       h('td', {}, n.attachments.length ? `${n.attachments.length}개` : '-'),
-      h('td', { class: 'right actions' }, h('button', { class: 'btn small', onclick: () => noticeForm(n) }, '수정'), h('button', { class: 'btn small danger-text', onclick: () => deleteItem('notices', n, '공지') }, '삭제'))
+      h('td', { class: 'right actions' }, noticeButtons(n))
     )
   );
-  const linkRows = state.links.map((l) =>
+  const linkRows = state.links.filter((l) => match(l.title, l.url)).map((l) =>
     h(
       'tr',
       {},
-      moveButtons('links', l, state.links),
+      moveButtons('links', l, state.links, searching),
       h('td', {}, l.title),
       h('td', { class: 'url' }, h('a', { href: l.url, target: '_blank', rel: 'noopener noreferrer' }, l.url)),
       h('td', { class: 'right actions' }, h('button', { class: 'btn small', onclick: () => linkForm(l) }, '수정'), h('button', { class: 'btn small danger-text', onclick: () => deleteItem('links', l, '사이트 링크') }, '삭제'))
     )
   );
-  return h(
-    'section',
-    {},
-    pageHead('관리', '가이드·공지·관련 사이트를 한곳에서 등록·수정·삭제하고 표시 순서를 바꿉니다.', h('button', { class: 'btn', onclick: passwordForm }, '비밀번호 변경')),
+  return [
     section('가이드', '+ 가이드 추가', () => guideForm(null, 'user'), ['순서', '구분', '제목', '현재 버전', '본문 파일', '최근 변경', '작업'], guideRows, '등록된 가이드가 없습니다.'),
     section('공지', '+ 공지 등록', () => noticeForm(null), ['제목', '상태', '게시 기간', '첨부', '작업'], noticeRows, '등록된 공지가 없습니다.'),
-    section('관련 사이트', '+ 사이트 추가', () => linkForm(null), ['순서', '이름', '주소', '작업'], linkRows, '등록된 사이트가 없습니다.')
-  );
+    section('관련 사이트', '+ 사이트 추가', () => linkForm(null), ['순서', '이름', '주소', '작업'], linkRows, '등록된 사이트가 없습니다.'),
+  ];
 }
 
 // ------------------------------------------------------------ 관련 사이트
@@ -1150,7 +1561,7 @@ function linkForm(l) {
 }
 
 async function deleteItem(kind, item, label) {
-  const ok = await confirmDialog({ title: `${label} 삭제`, body: `「${item.title}」 을(를) 삭제합니다. 되돌릴 수 없습니다.`, okLabel: '삭제', danger: true });
+  const ok = await confirmDialog({ title: `${label} 삭제`, body: `「${item.title}」 을(를) 삭제합니다. ${TRASH_NOTE}`, okLabel: '삭제', danger: true });
   if (!ok) return;
   await run(null, async () => {
     await api('DELETE', `/api/admin/${kind}/${item.id}`);
@@ -1209,7 +1620,14 @@ function downloadCsv(s, rows) {
 function settingsPage(id) {
   const s = state.sheets.find((x) => x.id === id) || state.sheets[0];
   const head = pageHead('설정값', '서비스별 경로와 코드를 표로 관리합니다.', state.admin && h('button', { class: 'btn primary', onclick: () => sheetForm(null) }, '+ 탭 추가'));
-  if (!s) return h('section', {}, head, emptyBox('등록된 설정값이 없습니다.', state.admin ? '「탭 추가」로 첫 표를 만들어 보세요.' : ''));
+  if (!s && !state.admin)
+    return h(
+      'section',
+      {},
+      head,
+      h('div', { class: 'empty' }, h('strong', {}, '관리자 로그인이 필요합니다.'), h('p', {}, '지금은 모두에게 공개된 설정값이 없습니다. 관리자로 로그인하면 표를 보고 수정할 수 있습니다.'), h('p', { class: 'retry' }, h('button', { class: 'btn primary', onclick: () => (state.previewing ? viewAsUser(false) : loginDialog()) }, state.previewing ? '관리자 모드로 돌아가기' : '관리자 로그인')))
+    );
+  if (!s) return h('section', {}, head, emptyBox('등록된 설정값이 없습니다.', '「탭 추가」로 첫 표를 만들어 보세요.'));
 
   const tabs = h(
     'nav',
@@ -1225,6 +1643,7 @@ function settingsPage(id) {
       { class: 'admin-bar sheet-bar' },
       h('button', { class: 'btn small primary', onclick: () => sheetEditor(s) }, '표 수정 (행·열 추가)'),
       h('button', { class: 'btn small', onclick: () => sheetForm(s) }, '탭 이름·공개 설정'),
+      h('button', { class: 'btn small', onclick: () => sheetHistory(s) }, '이전 내용'),
       move(-1, '◀ 탭 앞으로', '앞으로', i === 0),
       move(1, '탭 뒤로 ▶', '뒤로', i === state.sheets.length - 1),
       h('button', { class: 'btn small danger-text', onclick: () => deleteSheet(s) }, '탭 삭제')
@@ -1313,7 +1732,7 @@ function sheetForm(s) {
 }
 
 async function deleteSheet(s) {
-  const ok = await confirmDialog({ title: '설정값 탭 삭제', body: `「${s.title}」 탭과 안에 있는 ${s.rows.length}개 행이 모두 삭제됩니다. 되돌릴 수 없습니다.`, okLabel: '삭제', danger: true });
+  const ok = await confirmDialog({ title: '설정값 탭 삭제', body: `「${s.title}」 탭과 안에 있는 ${s.rows.length}개 행을 모두 삭제합니다. ${TRASH_NOTE}`, okLabel: '삭제', danger: true });
   if (!ok) return;
   await run(null, async () => {
     await api('DELETE', '/api/admin/sheets/' + s.id);
@@ -1322,10 +1741,28 @@ async function deleteSheet(s) {
   });
 }
 
+// 저장하기 전 내용 목록. 고르면 편집 창에 불러오고, 확인한 뒤 저장해야 반영된다
+async function sheetHistory(s) {
+  await run(null, async () => {
+    const { history } = await api('GET', `/api/admin/sheets/${s.id}/history`);
+    const m = openModal({
+      title: `이전 내용 — ${s.title}`,
+      wide: true,
+      body: history.length
+        ? [
+            h('p', { class: 'muted' }, '표를 저장할 때마다 바뀌기 전 내용을 최근 10개까지 보관합니다. 불러온 뒤 내용을 확인하고 「저장」을 눌러야 되돌려집니다.'),
+            h('table', { class: 'table' }, h('thead', {}, h('tr', {}, h('th', {}, '저장했던 때'), h('th', {}, '크기'), h('th', {}, '첫 번째 행'), h('th', { class: 'right' }, '작업'))), h('tbody', {}, history.map((x) => h('tr', {}, h('td', { class: 'nowrap' }, fmtDate(x.at)), h('td', { class: 'nowrap' }, `${x.rows.length}행 · ${x.columns.length}열`), h('td', {}, x.rows[0].filter(Boolean).slice(0, 2).join(' · ').slice(0, 80)), h('td', { class: 'right actions' }, h('button', { class: 'btn small', onclick: () => (m.close(), sheetEditor(s, x)) }, '불러오기')))))),
+          ]
+        : emptyBox('보관된 이전 내용이 없습니다.', '표를 수정해 저장하면 바뀌기 전 내용이 여기에 남습니다.'),
+      actions: [{ label: '닫기', onclick: () => m.close() }],
+    });
+  });
+}
+
 // 표 편집: 열·행 추가/삭제/순서 변경과 값 입력을 한 창에서 하고, 저장을 눌러야 반영된다
-function sheetEditor(s) {
-  const columns = s.columns.slice();
-  const rows = s.rows.map((r) => r.slice());
+function sheetEditor(s, old) {
+  const columns = (old || s).columns.slice();
+  const rows = (old || s).rows.map((r) => r.slice());
   const addRow = () => rows.push(columns.map(() => ''));
   if (!rows.length) addRow();
   const box = h('div', { class: 'sheet-edit' });
@@ -1361,7 +1798,7 @@ function sheetEditor(s) {
   const removeColumn = async (j) => {
     if (columns.length === 1) return toast('열은 1개 이상 있어야 합니다.', true);
     const used = rows.filter((r) => r[j].trim()).length;
-    if (used && !(await confirmDialog({ title: '열 삭제', body: `「${columns[j] || '이름 없는 열'}」 열과 입력된 값 ${used}개를 지웁니다. 표를 저장하면 되돌릴 수 없습니다.`, okLabel: '열 삭제', danger: true }))) return;
+    if (used && !(await confirmDialog({ title: '열 삭제', body: `「${columns[j] || '이름 없는 열'}」 열과 입력된 값 ${used}개를 지웁니다. 저장한 뒤에는 「이전 내용」에서 되돌릴 수 있습니다.`, okLabel: '열 삭제', danger: true }))) return;
     columns.splice(j, 1);
     rows.forEach((r) => r.splice(j, 1));
     update(`[data-col="${Math.min(j, columns.length - 1)}"]`);
@@ -1442,7 +1879,7 @@ function sheetEditor(s) {
   draw();
 
   const m = openModal({
-    title: `표 수정 — ${s.title}`,
+    title: old ? `이전 내용 불러오기 — ${s.title} (${fmtDate(old.at)})` : `표 수정 — ${s.title}`,
     wide: 'xl',
     guard: true,
     body: [
@@ -1469,6 +1906,7 @@ function sheetEditor(s) {
       },
     ],
   });
+  if (old) m.dirty = true; // 저장하지 않고 닫으면 확인한다
   focusOn('[data-cell="0:0"]');
 }
 
@@ -1480,7 +1918,9 @@ const attachmentList = (files) =>
   files.length > 0 &&
   h('ul', { class: 'attachments' }, files.map((f) => h('li', {}, h('a', { href: fileUrl(f, true), download: dlName(f) }, '📎 ' + f.name), h('span', { class: 'muted' }, ' ' + fmtSize(f.size)))));
 
+const noticeOpen = new Map(); // 펼치거나 접은 상태를 다시 그린 뒤에도 유지한다
 function noticesPage() {
+  const few = state.notices.length <= 3;
   return h(
     'section',
     {},
@@ -1489,26 +1929,29 @@ function noticesPage() {
       ? h(
           'div',
           { class: 'stack' },
-          state.notices.map((n) =>
+          state.notices.map((n, i) =>
             h(
               'article',
               { class: 'card notice' },
               h(
-                'div',
-                { class: 'card-main' },
+                'details',
+                { class: 'card-main', open: (noticeOpen.has(n.id) ? noticeOpen.get(n.id) : few || i === 0) ? '' : null, ontoggle: (e) => noticeOpen.set(n.id, e.currentTarget.open) },
                 h(
-                  'div',
-                  { class: 'card-top' },
+                  'summary',
+                  {},
+                  h('div', { class: 'card-top' },
                   h('h2', {}, n.title),
+                  newBadge(n.startAt || n.createdAt),
                   state.admin && h('span', { class: 'badge ' + STATUS[n.status][1] }, STATUS[n.status][0]),
                   state.admin && n.popup && h('span', { class: 'badge' }, '팝업')
+                  ),
+                  h('div', { class: 'card-meta' }, state.admin ? `게시 기간: ${period(n)}` : `${fmtDate(n.startAt || n.createdAt)} 게시`, n.attachments.length > 0 && ` · 첨부 ${n.attachments.length}개`)
                 ),
-                h('div', { class: 'card-meta' }, state.admin ? `게시 기간: ${period(n)}` : `${fmtDate(n.startAt || n.createdAt)} 게시`),
                 markdown(n.body, n.attachments),
                 attachmentList(n.attachments)
               ),
               state.admin &&
-                h('div', { class: 'admin-bar' }, h('button', { class: 'btn small', onclick: () => noticeForm(n) }, '수정'), h('button', { class: 'btn small danger-text', onclick: () => deleteItem('notices', n, '공지') }, '삭제'))
+                h('div', { class: 'admin-bar' }, noticeButtons(n))
             )
           )
         )
@@ -1597,11 +2040,14 @@ function noticeForm(n) {
 }
 
 // 접속 시 팝업: 게시 기간 중이고 '오늘 하루 보지 않기'를 누르지 않은 공지를 한 창에 모아 표시
-function showPopups() {
+const shownPopups = new Set(); // 이 화면에서 이미 띄운 공지
+function showPopups(onlyNew) {
   const today = new Date().toDateString();
   const hiddenKey = (n) => `aocr-notice-hide-${n.id}`;
-  const list = state.notices.filter((n) => n.popup && n.status === 'active' && localStorage.getItem(hiddenKey(n)) !== today);
+  const mark = (n) => `${today}|${n.updatedAt}`; // 공지가 수정되면 오늘 숨겼어도 다시 보인다
+  const list = state.notices.filter((n) => n.popup && n.status === 'active' && localStorage.getItem(hiddenKey(n)) !== mark(n) && !(onlyNew && shownPopups.has(n.id + n.updatedAt)));
   if (!list.length) return;
+  list.forEach((n) => shownPopups.add(n.id + n.updatedAt));
   const many = list.length > 1;
   const skip = h('input', { type: 'checkbox' });
   const m = openModal({
@@ -1610,7 +2056,7 @@ function showPopups() {
     body: list.map((n) => h('section', { class: 'popup-notice' }, many && h('h3', {}, n.title), markdown(n.body, n.attachments), attachmentList(n.attachments))),
     footLeft: h('label', { class: 'check foot-left' }, skip, ' 오늘 하루 보지 않기'),
     onClose: () => {
-      if (skip.checked) list.forEach((n) => localStorage.setItem(hiddenKey(n), today));
+      if (skip.checked) list.forEach((n) => localStorage.setItem(hiddenKey(n), mark(n)));
     },
     actions: [{ label: '닫기', kind: 'primary', onclick: () => m.close() }],
   });
@@ -1629,6 +2075,7 @@ function helpDialog() {
         ['받은 파일 위치', '보통 내 PC의 「다운로드」 폴더에 저장됩니다. 파일 이름은 가이드 제목으로 시작합니다.'],
         ['문서가 보이지 않을 때', '「새 창에서 열기」나 다운로드를 이용하세요. 화면 전체가 이상하면 크롬(Chrome)이나 엣지(Edge) 최신 버전으로 접속하세요.'],
         state.sheets.length > 0 && ['설정값 복사', '「설정값」 메뉴의 표에서 값 옆의 「복사」를 누르면 그대로 붙여 넣을 수 있습니다.'],
+        ['다른 사람에게 알려주기', '가이드를 열고 「주소 복사」를 누른 뒤 메신저나 메일에 붙여 넣으세요.'],
         ['공지 다시 보기', '팝업을 닫았어도 「공지사항」 메뉴에서 다시 볼 수 있습니다.'],
       ].filter(Boolean)),
       state.admin &&
@@ -1636,9 +2083,14 @@ function helpDialog() {
           ['새 가이드 올리기', '「관리」 → 「+ 가이드 추가」에서 제목을 입력하고 파일을 고른 뒤 「게시」를 누르세요.'],
           ['내용이 바뀌었을 때', '「새 버전」으로 새 파일을 올리세요. 이전 파일은 사용자에게 보이지 않지만 보관됩니다.'],
           ['잘못 올렸을 때', '「버전 관리」에서 이전 버전의 「이 버전으로 되돌리기」를 누르면 바로 바뀝니다.'],
-          ['잠시 숨기기', '「수정」에서 「사용자 화면에 공개」를 끄세요. 삭제하면 되돌릴 수 없으니 숨기기를 먼저 고려하세요.'],
+          ['잠시 숨기기', '「수정」에서 「사용자 화면에 공개」를 끄세요.'],
+          ['잘못 삭제했을 때', '「관리」 → 「휴지통」에서 「복원」을 누르세요. 삭제한 지 30일이 지나면 자동으로 지워집니다.'],
+          ['백업하기', '「관리」 → 「백업·배포」에서 「전체 백업 받기」를 누르고, 받은 파일을 다른 곳에 보관하세요. 한 달에 한 번 이상 권합니다.'],
+          ['누가 바꿨는지 확인하기', '「관리」 → 「작업 기록」에서 시각과 접속 IP를 볼 수 있습니다.'],
           ['설정값 관리하기', '「설정값」 → 「표 수정」에서 행(서비스)과 열(항목)을 추가하세요. 엑셀에서 복사해 붙여 넣을 수도 있습니다.'],
-          ['공지 띄우기', '「+ 공지 등록」에서 기간을 정하면 그 기간에만 보입니다. 팝업으로 띄울지도 고를 수 있습니다.'],
+          ['설정값을 잘못 저장했을 때', '「설정값」 → 「이전 내용」에서 저장하기 전 표를 불러온 뒤 「저장」을 누르세요.'],
+          ['사용자 화면 확인하기', '오른쪽 위 「사용자 화면 보기」를 누르면 일반 사용자에게 보이는 그대로 볼 수 있습니다. 로그아웃하지 않아도 됩니다.'],
+          ['공지 띄우기', '「+ 공지 등록」에서 기간을 정하면 그 기간에만 보입니다. 팝업으로 띄울지도 고를 수 있습니다. 바로 내리려면 「게시 종료」를 누르세요.'],
         ]),
     ],
     actions: [{ label: '닫기', kind: 'primary', onclick: () => m.close() }],
@@ -1699,7 +2151,11 @@ window.addEventListener('hashchange', () => {
   // 뒤로 가기 등으로 화면이 바뀌면 열린 창을 닫는다. 작성·업로드 중인 창이 있으면 그대로 둔다.
   if (!modals.some((m) => m.dirty || m.busy)) while (modals.length) modals[modals.length - 1].close();
   render();
+  refresh(3000);
 });
+window.addEventListener('focus', () => refresh(30000));
+document.addEventListener('visibilitychange', () => refresh(30000));
+setInterval(() => refresh(240000), 300000);
 
 // 내려받기를 누르면 어디에 저장되는지 알려준다
 document.addEventListener('click', (e) => {
