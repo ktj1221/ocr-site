@@ -20,6 +20,11 @@
   if (!db.deleted) db.deleted = [];
   if (!db.audit) db.audit = [];
   if (!db.contacts) db.contacts = { rev: 1, items: [] };
+  if (!db.inquiries) db.inquiries = [];
+  if (!db.faqs) db.faqs = [];
+  if (!db.menus) db.menus = { rev: 1, items: {} };
+  if (!db.envColors) db.envColors = { rev: 1, prod: 'red', dev: 'green', stg: 'orange' };
+  for (const l of [...db.links, ...db.deleted.filter((t) => t.kind === 'link').map((t) => t.item)]) if (!l.sites) l.sites = [{ env: '', url: l.url, note: '' }];
   for (const x of [...db.guides, ...db.guides.flatMap((g) => g.versions), ...db.notices, ...db.links]) x.rev = x.rev || 1;
   const nextRev = (body, item) => (body.rev !== undefined && body.rev !== item.rev ? fail('그 사이 다른 관리자가 이 내용을 수정했습니다. 새로고침(F5)해서 최신 내용에 다시 반영하세요.') : (item.rev || 1) + 1);
   const audit = (action, target = '', detail = '') => {
@@ -27,7 +32,7 @@
   };
   const moveToTrash = (kind, item, title, extra = {}) => {
     db.deleted.push({ id: newId(), kind, title, at: nowIso(), item, ...extra });
-    audit({ guide: '가이드 삭제', version: '버전 삭제', notice: '공지 삭제', link: '사이트 삭제', sheet: '설정값 탭 삭제' }[kind], title, '휴지통으로 이동');
+    audit({ guide: '가이드 삭제', version: '버전 삭제', notice: '공지 삭제', link: '사이트 삭제', sheet: '설정값 탭 삭제', inquiry: '문의 삭제', faq: '자주 묻는 질문 삭제' }[kind], title, '휴지통으로 이동');
   };
   const deletedFileIds = (t) => (t.kind === 'guide' ? t.item.versions.flatMap(versionFileIds) : t.kind === 'version' ? versionFileIds(t.item) : t.kind === 'notice' ? t.item.attachments : []);
   const purgeDeleted = (t) => {
@@ -147,7 +152,12 @@
     description: text(b.description, '설명', 500),
     hidden: b.hidden === true,
   });
-  const linkFields = (b) => ({ title: text(b.title, '사이트 이름', 100, true), url: httpUrl(b.url, '주소'), description: text(b.description, '설명', 300) });
+  const linkFields = (b) => {
+    const title = text(b.title, '사이트 이름', 100, true);
+    if (!b.sites.length) fail('주소를 하나 이상 입력하세요.');
+    const sites = b.sites.map((x) => ({ env: x.env, url: httpUrl(x.url, '주소'), note: text(x.note, '메모', 300) }));
+    return { title, url: sites[0].url, sites, description: text(b.description, '설명', 300) };
+  };
   const noticeFields = (b) => {
     const startAt = b.startAt || null;
     const endAt = b.endAt === 'now' ? new Date(Date.now() - 1).toISOString() : b.endAt || null;
@@ -155,6 +165,31 @@
     const attachments = attachmentIds(b.attachments, 10);
     return { title: text(b.title, '제목', 100, true), body: text(b.body, '내용', 10000), startAt, endAt, popup: b.popup !== false, archive: b.archive !== false, attachments };
   };
+
+  // 문의·개선 의견
+  const cleanCode = (v) => String(v || '').toUpperCase().replace(/[^0-9A-Z]/g, '').replace(/(.{4})(?=.)/g, '$1-');
+  const viewInquiry = ({ id, rev, memo, ...q }) => q;
+  const viewInquiryAdmin = ({ code, ...q }) => q;
+  function inquiryApi(key, body) {
+    const at = nowIso();
+    if (key === 'POST /api/inquiries/lookup') {
+      const codes = body.codes.map(cleanCode);
+      return { items: db.inquiries.filter((q) => codes.includes(q.code)).map(viewInquiry).reverse() };
+    }
+    if (key === 'POST /api/inquiries/reply') {
+      const message = text(body.text, '내용', 3000, true);
+      const q = db.inquiries.find((x) => x.code === cleanCode(body.code)) || fail('접수번호에 맞는 문의가 없습니다. 번호를 다시 확인하세요.');
+      q.messages.push({ from: 'user', text: message, at });
+      return viewInquiry(Object.assign(q, { status: 'new', updatedAt: at, rev: q.rev + 1 }));
+    }
+    const title = text(body.title, '제목', 100, true);
+    const message = text(body.body, '내용', 3000, true);
+    const g = db.guides.find((x) => x.id === body.guideId);
+    db.inquirySeq = (db.inquirySeq || 0) + 1;
+    const q = { id: newId(), no: db.inquirySeq, code: cleanCode((newId() + newId()).slice(0, 12)), kind: body.kind, title, guideId: g ? g.id : null, guideTitle: g ? g.title : '', status: 'new', memo: '', rev: 1, createdAt: at, updatedAt: at, messages: [{ from: 'user', text: message, at }] };
+    db.inquiries.push(q);
+    return viewInquiry(q);
+  }
 
   // ---------------------------------------------------------- API
   async function api(method, url, body = {}) {
@@ -171,13 +206,23 @@
         previewing: asUser && isAdmin(),
         guides: db.guides.filter((g) => admin || (currentVersion(g) && !g.hidden)).map((g) => viewGuide(g, admin)),
         links: db.links,
+        envColors: db.envColors,
+        menus: db.menus,
         sheets: db.sheets.filter((s) => admin || s.public).map(viewSheet),
         notices: db.notices.filter((n) => admin || noticeVisible(n)).map(viewNotice).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
         contacts: db.contacts,
+        faqs: db.faqs,
+        newInquiries: admin ? db.inquiries.filter((q) => q.status === 'new').length : 0,
         maxUploadMb: MAX_UPLOAD_MB,
       };
     }
+    if (key.startsWith('POST /api/inquiries')) {
+      const out = inquiryApi(key, body);
+      save();
+      return JSON.parse(JSON.stringify(out));
+    }
     if (key === 'POST /api/admin/login') {
+      text(body.name, '작업자 이름', 30, true);
       if (body.password !== PASSWORD) fail('비밀번호가 올바르지 않습니다.');
       sessionStorage.setItem(ADMIN_KEY, '1');
       return { ok: true };
@@ -227,7 +272,15 @@
         g.currentVersionId = v.id;
         g.updatedAt = v.createdAt;
         g.history.push({ at: v.createdAt, action: 'publish', version, from: prev ? prev.version : null, author: v.author });
-        return { guide: viewGuide(g, true), version: viewVersion(v), previous: prev ? prev.version : null };
+        // 새 버전과 직전 버전만 남기고 그보다 오래된 버전은 휴지통으로 옮긴다
+        const old = g.versions.filter((x) => x !== v && x !== prev);
+        g.versions = g.versions.filter((x) => !old.includes(x));
+        for (const x of old) {
+          moveToTrash('version', x, `${g.title} ${x.version}`, { guideId: g.id });
+          g.history.push({ at: v.createdAt, action: 'delete', version: x.version, from: null, author: '' });
+        }
+        const removed = old.map((x) => x.version);
+        return { guide: viewGuide(g, true), version: viewVersion(v), previous: prev ? prev.version : null, removed };
       }
       if ((m = /^(PUT|DELETE) \/api\/admin\/guides\/(\w+)\/versions\/(\w+)$/.exec(key))) {
         const g = findGuide(m[2]);
@@ -274,6 +327,8 @@
         return { guide: viewGuide(g, true) };
       }
       // --- 관련 사이트
+      if (key === 'PUT /api/admin/menus') return (db.menus = { rev: nextRev(body, db.menus), items: body.items });
+      if (key === 'PUT /api/admin/env-colors') return (db.envColors = { rev: nextRev(body, db.envColors), prod: body.prod, dev: body.dev, stg: body.stg });
       if (key === 'POST /api/admin/links') {
         const link = { id: newId(), rev: 1, ...linkFields(body) };
         db.links.push(link);
@@ -338,6 +393,37 @@
         moveToTrash('notice', n, n.title);
         return { ok: true };
       }
+      // --- 문의 · 자주 묻는 질문
+      if (key === 'GET /api/admin/inquiries') return JSON.parse(JSON.stringify({ keepDays: 365, items: db.inquiries.map(viewInquiryAdmin).reverse() }));
+      if ((m = /^(PUT|DELETE) \/api\/admin\/inquiries\/(\w+)$/.exec(key))) {
+        const q = db.inquiries.find((x) => x.id === m[2]) || fail('문의를 찾을 수 없습니다. 새로고침한 뒤 확인하세요.');
+        if (m[1] === 'DELETE') {
+          db.inquiries = db.inquiries.filter((x) => x !== q);
+          moveToTrash('inquiry', q, '문의 #' + q.no);
+          return { ok: true };
+        }
+        const reply = text(body.reply, '답변', 3000);
+        const memo = text(body.memo, '관리자 메모', 1000);
+        const rev = nextRev(body, q);
+        if (reply) q.messages.push({ from: 'admin', text: reply, at: nowIso() });
+        if (reply || body.status !== q.status) q.updatedAt = nowIso();
+        Object.assign(q, { status: body.status, memo, rev });
+        audit(reply ? '문의 답변' : '문의 처리', '문의 #' + q.no);
+        return viewInquiryAdmin(q);
+      }
+      const faqFields = () => ({ question: text(body.question, '질문', 200, true), answer: text(body.answer, '답변', 5000, true) });
+      if (key === 'POST /api/admin/faqs') {
+        const f = { id: newId(), rev: 1, ...faqFields() };
+        db.faqs.push(f);
+        return f;
+      }
+      if ((m = /^(PUT|DELETE) \/api\/admin\/faqs\/(\w+)$/.exec(key))) {
+        const f = db.faqs.find((x) => x.id === m[2]) || fail('질문을 찾을 수 없습니다. 새로고침한 뒤 확인하세요.');
+        if (m[1] === 'PUT') return Object.assign(f, faqFields(), { rev: nextRev(body, f) });
+        db.faqs = db.faqs.filter((x) => x !== f);
+        moveToTrash('faq', f, f.question);
+        return { ok: true };
+      }
       // --- 담당자 · 이용 현황
       if (key === 'PUT /api/admin/contacts') {
         const items = body.items.map((c) => ({ team: text(c.team, '팀', 50), name: text(c.name, '이름', 30), phone: text(c.phone, '전화번호', 40) })).filter((c) => c.team || c.name || c.phone);
@@ -375,7 +461,7 @@
           const base = item.title;
           for (let i = 1; db.sheets.some((s) => s.title.toLowerCase() === item.title.toLowerCase()); i++) item.title = `${base.slice(0, 40)} (복원${i > 1 ? i : ''})`;
           db.sheets.push(item);
-        } else db[{ guide: 'guides', notice: 'notices', link: 'links' }[t.kind]].push(item);
+        } else db[{ guide: 'guides', notice: 'notices', link: 'links', faq: 'faqs', inquiry: 'inquiries' }[t.kind]].push(item);
         db.deleted = db.deleted.filter((x) => x !== t);
         audit('휴지통 복원', t.title);
         return { ok: true };

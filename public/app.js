@@ -1,16 +1,28 @@
 'use strict';
-/* Agentic OCR Enterprise 가이드 센터 - 화면 로직 (빌드 과정 없이 그대로 동작) */
+/* Agentic OCR 가이드 센터 - 화면 로직 (빌드 과정 없이 그대로 동작) */
 
-const state = { app: null, admin: false, previewing: false, guides: [], links: [], sheets: [], notices: [], contacts: { rev: 1, items: [] }, maxUploadMb: 200 };
-const CATEGORY = { user: '사용자 가이드', dev: '개발자 가이드' };
-const TABS = [
-  ['home', '홈'],
-  ['user', '사용자 가이드'],
-  ['dev', '개발자 가이드'],
-  ['notices', '공지사항'],
-  ['links', '관련 사이트'],
-  ['settings', '설정값'],
-];
+const state = { app: null, admin: false, previewing: false, guides: [], links: [], sheets: [], notices: [], contacts: { rev: 1, items: [] }, faqs: [], envColors: {}, menus: { rev: 1, items: {} }, linkPairs: [], me: '', newInquiries: 0, idleMinutes: 0, maxUploadMb: 500 };
+// 메뉴의 기본 이름과 설명. 관리자가 「메뉴 이름」에서 바꾸면 state.menus 의 값을 쓴다
+const MENUS = {
+  user: ['사용자 가이드', '서비스 사용 방법과 업무별 활용 안내를 제공합니다.'],
+  dev: ['개발자 가이드', 'API 연동, 배포, 운영에 필요한 기술 문서를 제공합니다.'],
+  notices: ['공지사항', '서비스 변경, 점검 등 주요 소식을 안내합니다.'],
+  links: ['관련 사이트', '함께 사용하는 서비스와 참고 사이트로 바로 이동합니다.'],
+  settings: ['설정값', '서비스별 경로와 코드를 확인합니다.'],
+  support: ['문의·개선', '궁금한 점, 불편한 점, 있었으면 하는 기능을 알려 주세요. 로그인 없이 보내고 답변을 받을 수 있습니다.'],
+};
+const menuName = (key) => (state.menus.items[key] || {}).name || MENUS[key][0];
+const menuDesc = (key) => (state.menus.items[key] || {}).desc || MENUS[key][1];
+// 안내 문구 속 「메뉴」 이름도 바꾼 이름으로 보여준다
+const menuText = (text) => Object.keys(MENUS).reduce((s, key) => s.replaceAll(`「${MENUS[key][0]}」`, `「\0${key}」`), text).replace(/\0(\w+)/g, (_, key) => menuName(key));
+const CATEGORY = {
+  get user() {
+    return menuName('user');
+  },
+  get dev() {
+    return menuName('dev');
+  },
+};
 
 // 서버 없이 여는 미리보기 HTML 에서는 mock-api.js 가 서버 역할을 대신한다
 const MOCK = window.AOCR_MOCK || null;
@@ -64,30 +76,78 @@ async function api(method, url, body) {
   return data;
 }
 
-function uploadFile(file, onProgress) {
-  if (MOCK) return MOCK.upload(file, onProgress);
-  return new Promise((resolve, reject) => {
+// 한 조각 보내기. 연결 문제는 status 0 으로 돌려준다
+function sendPart(url, blob, onLoaded) {
+  return new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/admin/uploads?name=' + encodeURIComponent(file.name));
+    xhr.open('POST', url);
+    xhr.timeout = 180000;
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-    xhr.upload.onprogress = (e) => e.lengthComputable && onProgress && onProgress(e.loaded / e.total);
+    xhr.upload.onprogress = (e) => onLoaded(e.loaded);
     xhr.onload = () => {
       let data = {};
       try {
         data = JSON.parse(xhr.responseText);
       } catch {}
-      if (xhr.status >= 200 && xhr.status < 300) resolve(data);
-      else {
-        const err = new Error(failMessage(xhr.status, data, '업로드에 실패했습니다.'));
-        if (xhr.status === 401) {
-          err.handled = true;
-          sessionExpired();
-        }
-        reject(err);
-      }
+      resolve({ status: xhr.status, data });
     };
-    xhr.onerror = () => reject(new Error('업로드 중 연결이 끊어졌습니다. 서버 상태나 파일 크기 제한을 확인한 뒤 다시 시도하세요.'));
-    xhr.send(file);
+    xhr.onerror = xhr.ontimeout = () => resolve({ status: 0, data: {} });
+    xhr.send(blob);
+  });
+}
+
+// 큰 파일은 나누어 보내고, 끊기면 멈춘 곳부터 이어서 보낸다
+// begin: 처음(또는 처음부터 다시) 시작할 때 부른다, url(offset): 조각을 보낼 주소, accept(data): 응답을 받아 다 끝났으면 결과를 돌려준다
+const PART_SIZE = 8 * 1024 * 1024;
+const RETRY_WAITS = [1000, 2000, 4000, 8000, 15000];
+async function sendInParts(file, onProgress, { begin, url, accept }) {
+  let step = PART_SIZE;
+  let tries = 0;
+  let restarts = 0;
+  let offset = 0;
+  await begin();
+  for (;;) {
+    const from = offset;
+    // 고른 뒤에 파일이 지워지거나 바뀌면 읽을 수 없다. 연결 문제와 구분해 알린다
+    const part = await file.slice(from, from + step).arrayBuffer().catch(() => {
+      throw new Error('파일을 읽지 못했습니다. 파일을 옮기거나 고쳤다면 다시 선택해 주세요.');
+    });
+    const { status, data } = await sendPart(url(from), part, (n) => onProgress && onProgress(Math.min(1, (from + n) / file.size)));
+    if (status === 200) {
+      const result = accept(data);
+      if (result) return result;
+      if (data.received > offset) tries = 0;
+      offset = data.received;
+      continue;
+    }
+    if (status === 401) {
+      sessionExpired();
+      throw Object.assign(new Error(''), { handled: true });
+    }
+    if (status === 413 && !data.error && step > 256 * 1024) {
+      step /= 2; // 앞단 프록시의 크기 제한에 걸린 것이므로 더 작게 나눈다
+      continue;
+    }
+    if (status === 410 && restarts++ < 2) {
+      await begin();
+      offset = 0;
+      continue;
+    }
+    if (![0, 408, 429, 500, 502, 503, 504].includes(status) || tries >= RETRY_WAITS.length) {
+      const where = ' (' + fmtSize(offset) + ' / ' + fmtSize(file.size) + '까지 올림' + (status ? ', 오류 ' + status : '') + ')';
+      throw new Error((status ? failMessage(status, data, '업로드에 실패했습니다.') : '업로드 중 연결이 끊어졌습니다. 네트워크 상태를 확인한 뒤 다시 시도하세요.') + where);
+    }
+    await new Promise((r) => setTimeout(r, RETRY_WAITS[tries++]));
+  }
+}
+
+async function uploadFile(file, onProgress) {
+  if (MOCK) return MOCK.upload(file, onProgress);
+  let id;
+  return sendInParts(file, onProgress, {
+    begin: async () => ({ id } = await api('POST', '/api/admin/uploads/start', { name: file.name, size: file.size })),
+    url: (offset) => '/api/admin/uploads/' + id + '/part?offset=' + offset,
+    accept: (data) => data.file,
   });
 }
 
@@ -227,6 +287,7 @@ const fileKind = (f) => {
   if (ext === 'pdf') return 'pdf';
   if (ext === 'md' || ext === 'markdown') return 'md';
   if (ext === 'txt') return 'txt';
+  if (ext === 'docx') return 'docx';
   if (['png', 'jpg', 'jpeg', 'gif', 'webp'].includes(ext)) return 'img';
   return 'other';
 };
@@ -420,7 +481,7 @@ const openGuide = () => {
 };
 const screenKey = () => {
   const g = openGuide();
-  return JSON.stringify(g ? [state.admin, g] : [state.admin, state.guides, state.links, state.sheets, state.notices]);
+  return JSON.stringify(g ? [state.admin, state.menus, g] : [state.admin, state.guides, state.links, state.envColors, state.menus, state.sheets, state.notices, state.faqs, state.admin && state.newInquiries]);
 };
 async function refresh(minAge) {
   if (document.hidden || modals.length || !loadedAt || Date.now() - loadedAt < minAge) return;
@@ -428,10 +489,20 @@ async function refresh(minAge) {
   const seq = loadSeq;
   const data = await fetchState().catch(() => null); // 잠깐 끊긴 것이면 다음 기회에 다시 확인한다
   if (!data || seq !== loadSeq || modals.length) return;
+  // 새 버전이 배포됐으면 화면 코드도 새로 받는다. 옛 화면으로 저장하면 서버와 맞지 않을 수 있다
+  if (state.app && data.app.version && (data.app.version !== state.app.version || data.app.builtAt !== state.app.builtAt)) {
+    sessionStorage.setItem('aocr-updated', data.app.version);
+    return location.reload();
+  }
   const before = { key: screenKey(), admin: state.admin || state.previewing, guide: openGuide() };
   Object.assign(state, data);
   drawAppInfo();
   drawContacts();
+  // 답변이 왔는지 확인한다. 문의 화면을 보고 있으면 바로 보여준다
+  loadMine().then(
+    () => currentRoute().name === 'support' && !modals.length && freshInquiries().length && render(true),
+    () => {}
+  );
   if (!state.previewing) sessionStorage.removeItem(VIEW_KEY);
   if (screenKey() !== before.key || before.admin !== (state.admin || state.previewing)) {
     const el = document.activeElement;
@@ -458,7 +529,7 @@ async function viewAsUser(on) {
     else sessionStorage.removeItem(VIEW_KEY);
     if (on && currentRoute().name === 'admin') {
       adminHash = location.hash;
-      history.replaceState(null, '', '#/home');
+      history.replaceState(null, '', '#/user');
     } else if (on) adminHash = '';
     else if (adminHash) history.replaceState(null, '', adminHash);
     await load();
@@ -473,7 +544,9 @@ async function viewAsUser(on) {
 // ------------------------------------------------------------ 라우팅/렌더
 function currentRoute() {
   const parts = location.hash.replace(/^#\/?/, '').split('/');
-  return { name: parts[0] || 'home', id: parts[1] };
+  // 첫 화면은 사용자 가이드. 없는 주소(예전 #/home 포함)도 여기로 보낸다
+  const known = ['guide', 'admin', ...Object.keys(MENUS)].includes(parts[0]);
+  return { name: known ? parts[0] : 'user', id: parts[1] };
 }
 
 // keepScroll: 저장·삭제 뒤 다시 그릴 때는 보던 위치를 유지하고, 화면을 옮길 때만 맨 위로 간다
@@ -484,7 +557,7 @@ function render(keepScroll) {
   const r = currentRoute();
   const guide = r.name === 'guide' ? state.guides.find((g) => g.id === r.id) : null;
   const activeTab = guide ? guide.category : r.name;
-  const menu = [...TABS, state.admin && ['admin', '관리']].filter(Boolean);
+  const menu = [...Object.keys(MENUS).map((key) => [key, menuName(key)]), state.admin && ['admin', '관리']].filter(Boolean);
 
   document.getElementById('tabs').replaceChildren(
     ...menu.map(([key, label]) => h('a', { href: '#/' + key, class: 'tab' + (key === activeTab ? ' active' : ''), 'aria-current': key === activeTab ? 'page' : null }, label))
@@ -494,7 +567,7 @@ function render(keepScroll) {
     state.previewing
       ? h('div', { class: 'admin-on' }, h('span', { class: 'badge version' }, '사용자 화면 보는 중'), h('button', { class: 'btn small primary', onclick: () => viewAsUser(false) }, '관리자 모드로 돌아가기'))
       : state.admin
-      ? h('div', { class: 'admin-on' }, h('span', { class: 'badge admin' }, '관리자 모드'), h('button', { class: 'btn small', onclick: () => viewAsUser(true) }, '사용자 화면 보기'), h('button', { class: 'btn small', onclick: logout }, '로그아웃'))
+      ? h('div', { class: 'admin-on' }, h('span', { class: 'badge admin', title: state.me ? `작업자: ${state.me}` : null }, '관리자 모드'), h('button', { class: 'btn small', onclick: () => viewAsUser(true) }, '사용자 화면 보기'), h('button', { class: 'btn small', onclick: logout }, '로그아웃'))
       : h('button', { class: 'btn small ghost', onclick: () => loginDialog() }, '관리자')
   );
 
@@ -504,9 +577,9 @@ function render(keepScroll) {
   else if (r.name === 'notices') content = noticesPage();
   else if (r.name === 'links') content = linksPage();
   else if (r.name === 'settings') content = settingsPage(r.id);
+  else if (r.name === 'support') content = supportPage();
   else if (r.name === 'admin') content = state.admin ? adminPage(r.id) : emptyBox('관리자 전용 화면입니다.', '오른쪽 위 「관리자」로 로그인하세요.');
-  else if (r.name === 'user' || r.name === 'dev') content = guideList(r.name);
-  else content = homePage();
+  else content = guideList(r.name);
   view.classList.toggle('wide-view', r.name === 'settings'); // 열이 많은 표는 화면을 넓게 쓴다
   view.replaceChildren(content);
   window.scrollTo(0, scroll);
@@ -517,6 +590,7 @@ function render(keepScroll) {
   }
 
   const tabs = document.getElementById('tabs');
+  drawTabCounts();
   const active = tabs.querySelector('.active');
   if (active) tabs.scrollLeft = active.offsetLeft - tabs.offsetLeft - (tabs.clientWidth - active.offsetWidth) / 2;
   tabsHint();
@@ -549,75 +623,6 @@ const emptyBox = (title, desc) => h('div', { class: 'empty' }, h('strong', {}, t
 const pageHead = (title, desc, action) =>
   h('div', { class: 'page-head' }, h('div', {}, h('h1', {}, title), desc && h('p', { class: 'muted' }, desc)), action);
 
-// ------------------------------------------------------------ 홈 (통합 검색, 최근 소식)
-let homeQuery = '';
-const searchWords = (q) => q.normalize('NFC').toLowerCase().split(/\s+/).filter(Boolean);
-const hasWords = (words, ...texts) => {
-  const text = texts.join('\n').normalize('NFC').toLowerCase();
-  return words.every((w) => text.includes(w));
-};
-const fileNames = (v) => (v ? [v.file, ...v.attachments].filter(Boolean).map((f) => f.name) : []);
-const HOME_MAX = 5;
-
-function homeRow(attrs, title, badges, meta) {
-  return h('li', {}, h('a', attrs, h('span', { class: 'row-title' }, h('b', {}, title), badges), h('span', { class: 'row-meta' }, meta)));
-}
-const guideRow = (g) => homeRow({ href: '#/guide/' + g.id }, g.title, [g.current ? h('span', { class: 'badge version' }, g.current.version) : h('span', { class: 'badge warn' }, '미게시'), newBadge(g.current && g.current.createdAt), g.hidden && h('span', { class: 'badge' }, '비공개')], [CATEGORY[g.category], g.current && fmtDate(g.current.createdAt).slice(0, 10)].filter(Boolean).join(' · '));
-const noticeRow = (n) => homeRow({ href: '#/notices/' + n.id, onclick: () => noticeOpen.set(n.id, true) }, n.title, [n.status !== 'active' && h('span', { class: 'badge ' + STATUS[n.status][1] }, STATUS[n.status][0]), newBadge(n.status === 'active' && (n.startAt || n.createdAt))], fmtDate(n.startAt || n.createdAt).slice(0, 10));
-const homeBox = (title, more, rows, empty) =>
-  h('section', { class: 'home-box' }, h('div', { class: 'home-box-head' }, h('h2', {}, title), more), rows.length ? h('ul', { class: 'rows' }, rows) : h('p', { class: 'muted home-empty' }, empty));
-
-function homePage() {
-  const count = h('p', { class: 'muted home-count', role: 'status' });
-  const box = h('div', {});
-  const draw = () => {
-    const words = searchWords(homeQuery);
-    if (!words.length) {
-      count.textContent = '';
-      const recent = state.guides.filter((g) => g.current && !g.hidden).sort((a, b) => b.current.createdAt.localeCompare(a.current.createdAt)).slice(0, HOME_MAX);
-      const notices = state.notices.filter((n) => n.status === 'active').slice(0, HOME_MAX);
-      box.replaceChildren(
-        h(
-          'div',
-          { class: 'home-grid' },
-          homeBox('최근 업데이트된 가이드', h('span', { class: 'home-more' }, h('a', { href: '#/user' }, '사용자 가이드'), h('a', { href: '#/dev' }, '개발자 가이드')), recent.map(guideRow), '아직 등록된 가이드가 없습니다.'),
-          homeBox('공지사항', h('a', { class: 'home-more', href: '#/notices' }, '전체 보기'), notices.map(noticeRow), '게시 중인 공지가 없습니다.')
-        )
-      );
-      return;
-    }
-    const sheetRows = state.sheets.flatMap((s) => {
-      const hits = s.rows.filter((r) => hasWords(words, ...r)).length;
-      return hits || hasWords(words, s.title) ? [homeRow({ href: '#/settings/' + s.id, onclick: () => (sheetQuery = hits ? homeQuery : '') }, s.title, null, hits ? `일치하는 행 ${hits}개` : '표 이름 일치')] : [];
-    });
-    const groups = [
-      ...Object.keys(CATEGORY).map((c) => [CATEGORY[c], state.guides.filter((g) => g.category === c && hasWords(words, g.title, g.description, ...fileNames(g.current))).map(guideRow)]),
-      ['공지사항', state.notices.filter((n) => hasWords(words, n.title, n.body, ...n.attachments.map((f) => f.name))).map(noticeRow)],
-      ['관련 사이트', state.links.filter((l) => hasWords(words, l.title, l.description, l.url)).map((l) => homeRow({ href: l.url, target: '_blank', rel: 'noopener noreferrer' }, l.title + ' ↗', null, l.description || l.url))],
-      ['설정값', sheetRows],
-    ].filter(([, rows]) => rows.length);
-    count.textContent = `검색 결과 ${groups.reduce((n, [, rows]) => n + rows.length, 0)}건`;
-    box.replaceChildren(groups.length ? h('div', { class: 'stack' }, groups.map(([title, rows]) => homeBox(title, h('span', { class: 'muted' }, `${rows.length}건`), rows))) : emptyBox('검색 결과가 없습니다.', '단어를 줄이거나 다른 검색어로 찾아보세요. 문서 본문은 검색되지 않습니다.'));
-  };
-  const search = h('input', {
-    type: 'search',
-    placeholder: '가이드, 공지, 관련 사이트, 설정값 검색',
-    'aria-label': '통합 검색',
-    value: homeQuery,
-    oninput: () => {
-      homeQuery = search.value;
-      draw();
-    },
-  });
-  draw();
-  return h(
-    'div',
-    {},
-    h('div', { class: 'hero' }, h('h1', {}, 'Agentic OCR Enterprise 가이드 센터'), h('p', {}, '서비스 이용에 필요한 가이드와 기술 문서, 공지사항을 한곳에서 확인하세요.'), search, count),
-    box
-  );
-}
-
 // ------------------------------------------------------------ 가이드 목록
 const listView = { q: '', sort: 'default' }; // 탭을 옮겨도 유지되는 검색어·정렬
 const SORTS = { default: '기본순', recent: '최근 게시순', title: '이름순' };
@@ -639,7 +644,6 @@ function searchGuides(category) {
 function guideList(category) {
   const total = state.guides.filter((g) => g.category === category).length;
   const other = category === 'dev' ? 'user' : 'dev';
-  const desc = category === 'dev' ? 'API 연동, 배포, 운영에 필요한 기술 문서를 제공합니다.' : '서비스 사용 방법과 업무별 활용 안내를 제공합니다.';
   const count = h('span', { class: 'muted', role: 'status' });
   const results = h('div', {});
   const draw = () => {
@@ -678,7 +682,7 @@ function guideList(category) {
   return h(
     'section',
     {},
-    pageHead(CATEGORY[category], desc, state.admin && h('button', { class: 'btn primary', onclick: () => guideForm(null, category) }, '+ 가이드 추가')),
+    pageHead(menuName(category), menuDesc(category), state.admin && h('button', { class: 'btn primary', onclick: () => guideForm(null, category) }, '+ 가이드 추가')),
     (total > 0 || listView.q) && h('div', { class: 'list-tools' }, search, sort, count),
     results
   );
@@ -735,7 +739,8 @@ function guideDetail(g) {
         zipLink(g, cur, 'primary'),
         cur.file && h('a', { class: 'btn small', href: fileUrl(cur.file, true), download: dlName(cur.file) }, cur.attachments.length ? '본문만 다운로드' : '다운로드'),
         cur.file && fileKind(cur.file) === 'pdf' && h('a', { class: 'btn small', href: fileUrl(cur.file), target: '_blank', rel: 'noopener' }, '새 창에서 열기'),
-        !MOCK && h('button', { class: 'btn small', type: 'button', title: '이 가이드의 주소를 복사해 메신저나 메일로 알려줄 수 있습니다', onclick: () => copyText(location.href) }, '주소 복사')
+        !MOCK && h('button', { class: 'btn small', type: 'button', title: '이 가이드의 주소를 복사해 메신저나 메일로 알려줄 수 있습니다', onclick: () => copyText(location.href) }, '주소 복사'),
+        h('button', { class: 'btn small', type: 'button', onclick: () => inquiryForm(g) }, '이 가이드 문의하기')
       ),
     cur && cur.note && h('div', { class: 'note' }, h('b', {}, '이번 버전 변경 내용'), h('p', {}, cur.note)),
     cur && cur.attachments.length > 0 && h('div', { class: 'attach-box' }, h('b', {}, `붙임 파일 (${cur.attachments.length})`), attachmentList(cur.attachments)),
@@ -757,6 +762,75 @@ function docContents(content) {
   );
 }
 
+// 워드 문서를 그리는 라이브러리는 무거워서 처음 필요할 때만 받는다 (미리보기 HTML 에는 들어 있다)
+let docxReady = null;
+const loadScript = (src) =>
+  new Promise((resolve, reject) => {
+    const el = h('script', { src });
+    el.onload = resolve;
+    el.onerror = () => (el.remove(), reject(new Error('문서 보기 기능을 불러오지 못했습니다.')));
+    document.head.append(el);
+  });
+function docxLibrary() {
+  if (window.docx) return Promise.resolve(window.docx);
+  docxReady = docxReady || loadScript('vendor/jszip.min.js').then(() => loadScript('vendor/docx-preview.min.js')).then(() => window.docx);
+  docxReady.catch(() => (docxReady = null));
+  return docxReady;
+}
+
+const DOCX_MAX = 50 * 1024 * 1024;
+function docxView(f) {
+  const box = h('div', { class: 'docx-box', tabindex: 0, role: 'region', 'aria-label': f.name }, h('p', { class: 'muted' }, '문서를 여는 중…'));
+  const hint = h('p', { class: 'hint viewer-hint' }, '워드에서 볼 때와 글꼴이나 쪽 나눔이 조금 다를 수 있습니다. 정확한 모양은 내려받아 확인하세요.');
+  const view = h('div', {}, hint, box);
+  const draw = async () => {
+    const res = await fetch(fileUrl(f), { credentials: 'same-origin' });
+    if (!res.ok) throw new Error('문서를 불러오지 못했습니다.');
+    const buf = await res.arrayBuffer();
+    const head = new Uint8Array(buf, 0, Math.min(2, buf.byteLength));
+    if (head[0] !== 0x50 || head[1] !== 0x4b) throw new Error('암호나 문서보안(DRM)이 걸려 있어 화면에 표시할 수 없습니다.');
+    const lib = await docxLibrary();
+    // 문서의 서식과 사이트의 서식이 섞이지 않게 따로 떼어 놓은 영역에 그린다
+    const host = h('div', {});
+    const root = host.attachShadow({ mode: 'open' });
+    const styles = h('div', {});
+    const page = h('div', {});
+    root.append(styles, h('style', {}, '.docx-wrapper { background: none !important; padding: 0 !important; } .docx-wrapper > section.docx { max-width: none; margin: 0 auto 16px !important; box-shadow: 0 1px 4px rgba(20, 35, 60, .25) !important; } table { max-width: 100%; }'), page);
+    await lib.renderAsync(buf, page, styles, { useBase64URL: true, ignoreFonts: true, renderAltChunks: false, renderComments: false, renderChanges: false });
+    if (!page.querySelector('section')) throw new Error('문서 내용을 읽지 못했습니다.');
+    page.querySelectorAll('a').forEach((a) => {
+      const href = a.getAttribute('href') || '';
+      if (href.startsWith('#')) {
+        // 문서 안 이동: 주소를 바꾸면 사이트의 다른 화면으로 넘어가므로 직접 옮긴다
+        const name = safeDecode(href.slice(1));
+        a.addEventListener('click', (e) => {
+          e.preventDefault();
+          const target = [...page.querySelectorAll('[id]')].find((el) => el.id === name);
+          if (target) target.scrollIntoView();
+        });
+      } else if (/^(https?|mailto):/i.test(href)) {
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+      } else a.removeAttribute('href');
+    });
+    box.replaceChildren(host);
+  };
+  draw().catch((err) => {
+    console.error(err);
+    const known = /[가-힣]/.test(err.message);
+    view.replaceChildren(downloadBox(f, known ? err.message : '이 문서는 화면에 표시할 수 없습니다.'));
+  });
+  return view;
+}
+
+const downloadBox = (f, reason) =>
+  h(
+    'div',
+    { class: 'linkout' },
+    h('p', {}, reason + ' 내려받은 뒤 해당 프로그램(한글, 워드, 엑셀 등)으로 여세요.'),
+    h('a', { class: 'btn primary', href: fileUrl(f, true), download: dlName(f) }, f.name + ' 다운로드 (' + fmtSize(f.size) + ')')
+  );
+
 function guideBody(v) {
   if (v.type === 'url') {
     return h(
@@ -772,6 +846,9 @@ function guideBody(v) {
   const kind = fileKind(f);
   if (kind === 'pdf') return [h('p', { class: 'hint viewer-hint' }, '문서가 보이지 않으면 위의 「새 창에서 열기」를 누르거나 내려받아 확인하세요.'), h('iframe', { class: 'pdf', src: fileUrl(f), title: f.name })];
   if (kind === 'img') return h('img', { class: 'guide-img', src: fileUrl(f), alt: f.name });
+  if (kind === 'docx') return f.size > DOCX_MAX ? downloadBox(f, '문서가 커서 화면에 바로 표시하지 않습니다.') : docxView(f);
+  // 아주 큰 텍스트를 화면에 그리면 브라우저가 멈춘다
+  if ((kind === 'md' || kind === 'txt') && f.size > 5 * 1024 * 1024) return emptyBox('문서가 커서 화면에 바로 표시하지 않습니다.', `위의 「다운로드」로 받아 확인하세요. (${fmtSize(f.size)})`);
   if (kind === 'md' || kind === 'txt') {
     const box = h('div', { class: 'doc' }, h('p', { class: 'muted' }, '불러오는 중…'));
     const layout = h('div', {}, box);
@@ -790,12 +867,7 @@ function guideBody(v) {
       .catch((err) => box.replaceChildren(emptyBox(err.message, '새로고침(F5)한 뒤에도 같으면 관리자에게 알려 주세요.')));
     return layout;
   }
-  return h(
-    'div',
-    { class: 'linkout' },
-    h('p', {}, '이 파일은 화면에서 바로 볼 수 없습니다. 내려받은 뒤 해당 프로그램(한글, 워드, 엑셀 등)으로 여세요.'),
-    h('a', { class: 'btn primary', href: fileUrl(f, true), download: dlName(f) }, `${f.name} 다운로드 (${fmtSize(f.size)})`)
-  );
+  return downloadBox(f, '이 파일은 화면에서 바로 볼 수 없습니다.');
 }
 
 // ------------------------------------------------------------ 가이드 관리
@@ -916,7 +988,7 @@ function versionForm(g) {
   const version = h('input', { type: 'text', maxlength: 30, required: true, value: suggestVersion(curVer) });
   const note = h('textarea', { rows: 3, maxlength: 1000, placeholder: '예) 3장 API 응답 예시 수정' });
   const author = h('input', { type: 'text', maxlength: 50, value: localStorage.getItem('aocr-author') || '' });
-  const fileField = field('가이드 본문 파일', file, `PDF·이미지·텍스트·Markdown은 화면에서 바로 열리고, 한글(hwp)·워드·엑셀 등은 내려받아 보게 됩니다. (최대 ${state.maxUploadMb}MB)`, true);
+  const fileField = field('가이드 본문 파일', file, `PDF·워드(docx)·이미지·텍스트·Markdown은 화면에서 바로 열리고, 한글(hwp)·엑셀 등은 내려받아 보게 됩니다. (최대 ${state.maxUploadMb}MB)`, true);
   const urlField = field('가이드 사이트 주소', url, '다른 사이트에 있는 가이드를 연결합니다. 주소창의 주소를 그대로 붙여 넣으세요.', true);
   urlField.hidden = true;
   const attach = attachmentPicker();
@@ -990,7 +1062,7 @@ function confirmPublish(g, input, formModal) {
       input.note && ['변경 내용', input.note],
       input.author && ['작성자', input.author],
     ]),
-    curVer && h('p', { class: 'hint' }, `기존 ${curVer} 버전은 사용자 화면에서 숨겨지며, 버전 이력에서 언제든 되돌릴 수 있습니다.`),
+    curVer && h('p', { class: 'hint' }, `기존 ${curVer} 버전은 사용자 화면에서 숨겨지고, 「버전 관리」에서 되돌릴 수 있습니다. 직전 버전 하나만 보관하므로 그보다 오래된 버전은 휴지통으로 이동합니다.`),
     progress,
     status
   );
@@ -1012,7 +1084,7 @@ function confirmPublish(g, input, formModal) {
             else {
               status.textContent = '본문 파일 업로드 중…';
               // 게시 단계에서 실패해 다시 시도할 때 본문 파일을 또 올리지 않도록 결과를 기억한다
-              input.uploaded = input.uploaded || (await uploadFile(input.file, (p) => (progress.value = p / total)));
+              input.uploaded = input.uploaded || (await uploadFile(input.file, (p) => ((progress.value = p / total), (status.textContent = `본문 파일 업로드 중… ${Math.floor(p * 100)}% (${fmtSize(input.file.size)})`))));
               payload.fileId = input.uploaded.id;
             }
             if (extra) status.textContent = '붙임 파일 업로드 중…';
@@ -1029,7 +1101,7 @@ function confirmPublish(g, input, formModal) {
   });
 }
 
-function publishResult({ guide, version, previous }) {
+function publishResult({ guide, version, previous, removed }) {
   const m = openModal({
     title: '게시 완료',
     body: h(
@@ -1039,6 +1111,7 @@ function publishResult({ guide, version, previous }) {
       defs([
         ['현재 버전', version.version],
         ['이전 버전', previous ? `${previous} (숨김 처리, 되돌리기 가능)` : '없음'],
+        removed.length > 0 && ['휴지통으로 이동', removed.join(', ')],
         ['게시 시각', fmtDate(version.createdAt)],
         version.file ? ['본문 파일', `${version.file.name} (${fmtSize(version.file.size)})`] : ['연결 주소', version.url],
         version.attachments.length > 0 && ['붙임 파일', version.attachments.map((x) => x.name).join('\n')],
@@ -1321,7 +1394,7 @@ const headRow = (labels) => h('thead', {}, h('tr', {}, labels.map((t) => h('th',
 const adminTable = (labels, rows) => h('div', { class: 'table-wrap' + (labels.length < 5 ? ' compact' : '') }, h('table', { class: 'table' }, headRow(labels), h('tbody', {}, rows)));
 const adminBlock = (title, count, button, ...content) => h('div', { class: 'admin-section' }, h('div', { class: 'admin-section-head' }, h('h2', {}, title, count !== null && h('span', { class: 'muted' }, ` ${count}건`)), button), content);
 
-const DELETED_KIND = { guide: '가이드', version: '가이드 버전', notice: '공지', link: '관련 사이트', sheet: '설정값 탭' };
+const DELETED_KIND = { guide: '가이드', version: '가이드 버전', notice: '공지', link: '관련 사이트', sheet: '설정값 탭', inquiry: '문의', faq: '자주 묻는 질문' };
 function trashPanel() {
   return lazyBox('/api/admin/trash', ({ items, keepDays }) => {
     const restore = async (t, btn) => {
@@ -1371,27 +1444,27 @@ function auditPanel() {
   return lazyBox('/api/admin/audit', ({ items, total }) => {
     const box = h('div', {});
     const count = h('span', { class: 'muted', role: 'status' });
-    const cells = (e) => [fmtDate(e.at), e.action, e.target, e.detail, e.ip];
+    const cells = (e) => [fmtDate(e.at), e.who, e.action, e.target, e.detail, e.ip];
     const draw = () => {
       const words = query.normalize('NFC').toLowerCase().split(/\s+/).filter(Boolean);
       const list = items.filter((e) => words.every((w) => cells(e).join('\n').normalize('NFC').toLowerCase().includes(w)));
       count.textContent = words.length ? `검색 결과 ${list.length}건` : total > items.length ? `전체 ${total}건 중 최근 ${items.length}건` : `전체 ${total}건`;
-      const rows = list.slice(0, shown).map((e) => h('tr', {}, cells(e).map((v, i) => h('td', { class: i === 2 || i === 3 ? null : 'nowrap' }, v || '-'))));
+      const rows = list.slice(0, shown).map((e) => h('tr', {}, cells(e).map((v, i) => h('td', { class: i === 3 || i === 4 ? null : 'nowrap' }, v || '-'))));
       box.replaceChildren(
         ...[
-          rows.length ? adminTable(['시각', '한 일', '대상', '내용', '접속 IP'], rows) : emptyBox(words.length ? '검색 결과가 없습니다.' : '아직 기록이 없습니다.'),
+          rows.length ? adminTable(['시각', '작업자', '한 일', '대상', '내용', '접속 IP'], rows) : emptyBox(words.length ? '검색 결과가 없습니다.' : '아직 기록이 없습니다.'),
           list.length > shown && h('p', { class: 'retry' }, h('button', { class: 'btn', onclick: () => ((shown += 200), draw()) }, `더 보기 (${list.length - shown}건 남음)`)),
         ].filter(Boolean)
       );
     };
-    const search = h('input', { type: 'search', placeholder: '한 일, 대상, IP 검색', 'aria-label': '작업 기록 검색', value: query, oninput: () => ((query = search.value), (shown = 100), draw()) });
+    const search = h('input', { type: 'search', placeholder: '작업자, 한 일, 대상, IP 검색', 'aria-label': '작업 기록 검색', value: query, oninput: () => ((query = search.value), (shown = 100), draw()) });
     const csv = (e) =>
       run(e.currentTarget, async () => {
         const all = await api('GET', '/api/admin/audit?all=1');
-        downloadCsv({ title: '작업 기록', columns: ['시각', '한 일', '대상', '내용', '접속 IP'] }, all.items.map((x) => cells(x).map((v) => v || '')));
+        downloadCsv({ title: '작업 기록', columns: ['시각', '작업자', '한 일', '대상', '내용', '접속 IP'] }, all.items.map((x) => cells(x).map((v) => v || '')));
       });
     draw();
-    return adminBlock('작업 기록', null, null, h('p', { class: 'muted block-hint' }, '비밀번호를 함께 쓰므로 사람이 아니라 접속 IP로 구분합니다.'), h('div', { class: 'list-tools' }, search, count, h('button', { class: 'btn small', type: 'button', onclick: csv }, '엑셀용 파일(CSV) 받기')), box);
+    return adminBlock('작업 기록', null, null, h('p', { class: 'muted block-hint' }, '작업자는 로그인할 때 직접 입력한 이름입니다. 본인 확인을 거친 것은 아니므로 접속 IP와 함께 보세요.'), h('div', { class: 'list-tools' }, search, count, h('button', { class: 'btn small', type: 'button', onclick: csv }, '엑셀용 파일(CSV) 받기')), box);
   });
 }
 
@@ -1408,7 +1481,7 @@ function backupPanel() {
     const restore = async (s, btn) => {
       const ok = await confirmDialog({
         title: '보관본으로 복원',
-        body: `가이드·공지·관련 사이트·설정값이 모두 ${fmtDate(s.at)} 상태로 바뀝니다. 그 뒤에 바꾼 내용은 사라집니다. 지금 내용은 「복원 직전」 보관본으로 남겨 두므로 다시 되돌릴 수 있습니다.`,
+        body: `가이드·공지·관련 사이트·설정값이 모두 ${fmtDate(s.at)} 상태로 바뀝니다. 그 뒤에 바꾼 내용은 사라지고, 문의와 답변만 남습니다. 지금 내용은 「복원 직전」 보관본으로 남겨 두므로 다시 되돌릴 수 있습니다.`,
         okLabel: '이 시점으로 복원',
         danger: true,
       });
@@ -1457,25 +1530,15 @@ function backupPanel() {
 
 // 서버 앞단의 업로드 제한에 걸리지 않도록 나누어 올린다
 async function uploadBackup(file, onProgress) {
-  const step = Math.min(32, state.maxUploadMb) * 1024 * 1024;
   let id = '';
-  for (let offset = 0; offset < file.size; offset += step) {
-    const res = await fetch(`/api/admin/restore/upload?offset=${offset}&id=${id}`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file.slice(offset, offset + step), credentials: 'same-origin' }).catch(() => {
-      throw new Error('업로드 중 연결이 끊어졌습니다. 다시 시도하세요.');
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const err = new Error(failMessage(res.status, data, '업로드에 실패했습니다.'));
-      if (res.status === 401) {
-        err.handled = true;
-        sessionExpired();
-      }
-      throw err;
-    }
-    id = data.id;
-    onProgress(Math.min(1, (offset + step) / file.size));
-  }
-  return id;
+  return sendInParts(file, onProgress, {
+    begin: () => (id = ''),
+    url: (offset) => '/api/admin/restore/upload?offset=' + offset + '&id=' + id,
+    accept: (data) => {
+      id = data.id;
+      return data.received >= file.size && id;
+    },
+  });
 }
 
 function restoreDialog() {
@@ -1503,10 +1566,10 @@ function restoreDialog() {
                 body: [
                   defs([
                     ['백업한 때', info.createdAt ? fmtDate(info.createdAt) : '알 수 없음'],
-                    ['내용', `가이드 ${info.guides}개, 공지 ${info.notices}개, 관련 사이트 ${info.links}개, 설정값 탭 ${info.sheets}개`],
+                    ['내용', `가이드 ${info.guides}개, 공지 ${info.notices}개, 관련 사이트 ${info.links}개, 설정값 탭 ${info.sheets}개, 자주 묻는 질문 ${info.faqs}개, 문의 ${info.inquiries}건`],
                     ['첨부파일', `${info.files}개`],
                   ]),
-                  h('p', {}, '지금 사이트의 내용이 모두 이 백업으로 바뀝니다. 지금 내용은 「복원 직전」 보관본으로 남겨 둡니다. 관리자 비밀번호는 바뀌지 않습니다.'),
+                  h('p', {}, '지금 사이트의 내용이 모두 이 백업으로 바뀝니다. 다만 그 뒤에 들어온 문의와 답변은 지우지 않고 합칩니다. 지금 내용은 「복원 직전」 보관본으로 남겨 둡니다. 관리자 비밀번호는 바뀌지 않습니다.'),
                 ],
                 okLabel: '복원',
                 danger: true,
@@ -1527,6 +1590,7 @@ function restoreDialog() {
 
 const ADMIN_TABS = [
   ['', '게시물'],
+  ['inquiries', '문의'],
   ['contacts', '담당자'],
   ['stats', '이용 현황'],
   ['trash', '휴지통'],
@@ -1637,18 +1701,55 @@ function contactForm() {
 }
 function adminPage(tab = '') {
   const active = ADMIN_TABS.some(([key]) => key === tab) ? tab : '';
-  const panel = { contacts: contactPanel, stats: statsPanel, trash: trashPanel, backup: backupPanel, log: auditPanel }[active] || contentPanel;
+  const panel = { inquiries: inquiryPanel, contacts: contactPanel, stats: statsPanel, trash: trashPanel, backup: backupPanel, log: auditPanel }[active] || contentPanel;
   return h(
     'section',
     {},
-    pageHead('관리', '게시물과 담당자를 관리하고, 이용 현황·백업·작업 기록을 확인합니다.', h('button', { class: 'btn', onclick: passwordForm }, '비밀번호 변경')),
+    pageHead('관리', '게시물, 문의, 담당자를 관리하고, 이용 현황·백업·작업 기록을 확인합니다.', h('div', { class: 'head-actions' }, h('button', { class: 'btn', onclick: menuForm }, '메뉴 이름'), h('button', { class: 'btn', onclick: passwordForm }, '비밀번호 변경'))),
     h(
       'nav',
       { class: 'subtabs', 'aria-label': '관리 메뉴' },
-      ADMIN_TABS.map(([key, label]) => h('a', { href: '#/admin' + (key && '/' + key), class: 'subtab' + (key === active ? ' active' : ''), 'aria-current': key === active ? 'page' : null }, label))
+      ADMIN_TABS.map(([key, label]) => h('a', { href: '#/admin' + (key && '/' + key), class: 'subtab' + (key === active ? ' active' : ''), 'aria-current': key === active ? 'page' : null }, label, key === 'inquiries' && state.newInquiries > 0 && h('span', { class: 'count', title: '새 문의' }, state.newInquiries), key === 'backup' && state.backupDue && h('span', { class: 'badge warn', title: '최근 30일 안에 받은 전체 백업이 없습니다' }, '백업 필요')))
     ),
     panel()
   );
+}
+
+function menuForm() {
+  const rows = Object.keys(MENUS).map((key) => {
+    const x = state.menus.items[key] || {};
+    const [name, desc] = MENUS[key];
+    return { key, name: h('input', { type: 'text', maxlength: 20, value: x.name || '', placeholder: name }), desc: h('input', { type: 'text', maxlength: 100, value: x.desc || '', placeholder: desc }) };
+  });
+  const m = openModal({
+    title: '메뉴 이름',
+    wide: true,
+    guard: true,
+    body: textForm(
+      h('p', { class: 'hint' }, '바꿀 칸만 입력하세요. 비워 두면 흐리게 보이는 기본값을 씁니다. 이름만 바뀌며, 등록한 내용과 주소는 그대로입니다.'),
+      rows.map((r) => h('div', { class: 'row', role: 'group', 'aria-label': MENUS[r.key][0] }, field(MENUS[r.key][0] + ' → 새 이름', r.name), field('설명', r.desc)))
+    ),
+    actions: [
+      { label: '취소', onclick: () => void m.cancel() },
+      {
+        label: '저장',
+        kind: 'primary',
+        onclick: (btn) =>
+          run(btn, async () => {
+            const names = ['관리', ...rows.map((r) => r.name.value.trim() || MENUS[r.key][0])].map((x) => x.toLowerCase());
+            const twice = names.find((x, i) => names.indexOf(x) !== i);
+            if (twice) throw new Error('메뉴 이름이 겹칩니다: ' + twice);
+            // 기본값과 똑같이 적은 것은 바꾸지 않은 것으로 본다
+            const own = (value, base) => (value.trim() === base ? '' : value.trim());
+            const items = Object.fromEntries(rows.map((r) => [r.key, { name: own(r.name.value, MENUS[r.key][0]), desc: own(r.desc.value, MENUS[r.key][1]) }]));
+            await api('PUT', '/api/admin/menus', { rev: state.menus.rev, items });
+            m.close();
+            await load();
+            toast('메뉴 이름을 저장했습니다.');
+          }),
+      },
+    ],
+  });
 }
 
 function contentPanel() {
@@ -1692,6 +1793,7 @@ function adminSections() {
         : emptyBox(searching ? '검색 결과가 없습니다.' : emptyText)
     );
   const byCategory = Object.keys(CATEGORY).map((c) => state.guides.filter((g) => g.category === c));
+  const fileNames = (v) => (v ? [v.file, ...v.attachments].filter(Boolean).map((f) => f.name) : []);
   const guideRows = byCategory.flat().filter((g) => match(g.title, g.description, ...fileNames(g.current))).map((g) => {
     const cur = g.current;
     return h(
@@ -1724,13 +1826,13 @@ function adminSections() {
       h('td', { class: 'right actions' }, noticeButtons(n))
     )
   );
-  const linkRows = state.links.filter((l) => match(l.title, l.url)).map((l) =>
+  const linkRows = state.links.filter((l) => match(...siteText(l))).map((l) =>
     h(
       'tr',
       {},
       moveButtons('links', l, state.links, searching),
       h('td', {}, l.title),
-      h('td', { class: 'url' }, h('a', { href: l.url, target: '_blank', rel: 'noopener noreferrer' }, l.url)),
+      h('td', { class: 'url' }, l.sites.map((x) => h('div', { class: 'site-url' }, envBadge(x.env), h('a', { href: x.url, target: '_blank', rel: 'noopener noreferrer' }, x.url)))),
       h('td', { class: 'right actions' }, h('button', { class: 'btn small', onclick: () => linkForm(l) }, '수정'), h('button', { class: 'btn small danger-text', onclick: () => deleteItem('links', l, '사이트 링크') }, '삭제'))
     )
   );
@@ -1742,37 +1844,97 @@ function adminSections() {
 }
 
 // ------------------------------------------------------------ 관련 사이트
+// 서비스 하나가 한 줄. 운영·개발 주소를 늘 같은 자리에 나란히 두고 환경마다 색을 달리한다
+const ENV = { prod: '운영', dev: '개발', stg: '검증', '': '구분 없음' };
+const ENV_COLOR = { red: '빨강', orange: '주황', green: '초록', blue: '파랑', purple: '보라', gray: '회색' };
+const envClass = (env) => 'env-' + (state.envColors[env] || 'gray');
+const envBadge = (env) => env && h('span', { class: 'env-badge ' + envClass(env) }, ENV[env]);
+const siteText = (l) => [l.title, l.description, ...l.sites.flatMap((x) => [x.url, x.note, ENV[x.env]])];
+
 function linksPage() {
+  const pairs = state.admin ? state.linkPairs || [] : [];
+  // 검증은 쓰는 서비스가 있을 때만 자리를 만든다
+  const columns = ['prod', 'dev', ...(state.links.some((l) => l.sites.some((x) => x.env === 'stg')) ? ['stg'] : [])];
+  const tile = (l, x) =>
+    h(
+      'a',
+      { class: 'site ' + (x.env ? envClass(x.env) : 'env-none'), href: x.url, target: '_blank', rel: 'noopener noreferrer', 'aria-label': [l.title, x.env && ENV[x.env], '새 창에서 열기'].filter(Boolean).join(' ') },
+      h('span', { class: 'site-top' }, envBadge(x.env), h('b', {}, '열기 ↗')),
+      h('span', { class: 'url' }, x.url),
+      x.note && h('span', { class: 'site-note' }, x.note)
+    );
+  const row = (l) => {
+    const plain = l.sites.find((x) => x.env === '');
+    const envs = l.sites.some((x) => x.env);
+    return h(
+      'article',
+      { class: 'card site-row' },
+      h(
+        'div',
+        { class: 'site-line' },
+        h('div', { class: 'site-name' }, h('h2', {}, l.title), l.description && h('p', { class: 'card-desc' }, l.description)),
+        h(
+          'div',
+          { class: 'sites', style: '--columns: ' + columns.length },
+          envs &&
+            columns.map((env) => {
+              const x = l.sites.find((s) => s.env === env);
+              return x ? tile(l, x) : h('div', { class: 'site empty-site' }, ENV[env] + ' 주소 없음');
+            }),
+          plain && tile(l, plain)
+        )
+      ),
+      state.admin &&
+        h('div', { class: 'admin-bar' }, h('button', { class: 'btn small', onclick: () => linkForm(l) }, '수정'), h('button', { class: 'btn small danger-text', onclick: () => deleteItem('links', l, '사이트 링크') }, '삭제'))
+    );
+  };
   return h(
     'section',
     {},
-    pageHead('관련 사이트', '함께 사용하는 서비스와 참고 사이트로 바로 이동합니다.', state.admin && h('button', { class: 'btn primary', onclick: () => linkForm(null) }, '+ 사이트 추가')),
-    state.links.length
-      ? h(
-          'div',
-          { class: 'grid' },
-          state.links.map((l) =>
-            h(
-              'article',
-              { class: 'card' },
-              h('a', { class: 'card-main', href: l.url, target: '_blank', rel: 'noopener noreferrer' }, h('div', { class: 'card-top' }, h('h2', {}, l.title, ' ↗')), l.description && h('p', { class: 'card-desc' }, l.description), h('div', { class: 'card-meta url' }, l.url)),
-              state.admin &&
-                h('div', { class: 'admin-bar' }, h('button', { class: 'btn small', onclick: () => linkForm(l) }, '수정'), h('button', { class: 'btn small danger-text', onclick: () => deleteItem('links', l, '사이트 링크') }, '삭제'))
-            )
-          )
-        )
-      : emptyBox('등록된 사이트가 없습니다.')
+    pageHead(
+      menuName('links'),
+      menuDesc('links'),
+      state.admin && h('div', { class: 'head-actions' }, h('button', { class: 'btn', onclick: envColorForm }, '환경 색상'), h('button', { class: 'btn primary', onclick: () => linkForm(null) }, '+ 사이트 추가'))
+    ),
+    pairs.length > 0 && h('div', { class: 'note pair-note' }, h('span', {}, '이름이 같은 운영·개발 사이트가 따로 등록되어 있습니다. (' + pairs.map((p) => p.title).join(', ') + ')'), h('button', { class: 'btn small', onclick: () => pairLinks(pairs) }, '한 줄로 묶기')),
+    state.links.length ? h('div', { class: 'stack' }, state.links.map(row)) : emptyBox('등록된 사이트가 없습니다.')
   );
 }
 
-function linkForm(l) {
-  const title = h('input', { type: 'text', maxlength: 100, value: l ? l.title : '' });
-  const url = h('input', { type: 'url', maxlength: 2000, placeholder: 'https://', value: l ? l.url : '' });
-  const desc = h('input', { type: 'text', maxlength: 300, value: l ? l.description : '' });
+async function pairLinks(pairs) {
+  const ok = await confirmDialog({
+    title: '운영·개발 사이트 묶기',
+    body: [
+      h('p', {}, '아래 사이트를 서비스 하나로 합칩니다. 기존 설명은 환경별 메모로 옮기고, 원래 항목은 휴지통에 30일 동안 남습니다.'),
+      defs(pairs.map((p) => [p.title, p.items.map((x) => ENV[x.env] + ': ' + x.title).join('\n')])),
+    ],
+    okLabel: '묶기',
+  });
+  if (!ok) return;
+  await run(null, async () => {
+    await api('POST', '/api/admin/links/pair', {});
+    await load();
+    toast('운영·개발 사이트를 한 줄로 묶었습니다.');
+  });
+}
+
+function envColorForm() {
+  const picked = { ...state.envColors };
+  const line = (env) => {
+    const preview = h('span', {});
+    const show = () => ((preview.className = 'env-badge env-' + picked[env]), (preview.textContent = ENV[env]));
+    show();
+    return h(
+      'fieldset',
+      { class: 'swatches' },
+      h('legend', {}, preview),
+      Object.entries(ENV_COLOR).map(([key, label]) => h('label', { class: 'swatch' }, h('input', { type: 'radio', name: 'color-' + env, value: key, checked: picked[env] === key, onchange: () => ((picked[env] = key), show()) }), h('span', { class: 'dot env-' + key }), label))
+    );
+  };
   const m = openModal({
-    title: l ? '사이트 수정' : '사이트 추가',
+    title: '환경 색상',
     guard: true,
-    body: h('form', { class: 'form', onsubmit: (e) => e.preventDefault() }, field('사이트 이름', title, null, true), field('주소', url, '주소창의 주소를 그대로 붙여 넣으세요.', true), field('설명', desc, '선택')),
+    body: textForm(h('p', { class: 'hint' }, '관련 사이트의 모든 서비스에 같은 색을 씁니다. 색만으로 헷갈리지 않도록 환경 이름은 항상 함께 표시됩니다.'), ['prod', 'dev', 'stg'].map(line)),
     actions: [
       { label: '취소', onclick: () => void m.cancel() },
       {
@@ -1780,7 +1942,45 @@ function linkForm(l) {
         kind: 'primary',
         onclick: (btn) =>
           run(btn, async () => {
-            const body = { title: title.value, url: fullUrl(url.value), description: desc.value, rev: l ? l.rev : undefined };
+            if (new Set([picked.prod, picked.dev, picked.stg]).size < 3) throw new Error('환경마다 다른 색을 고르세요.');
+            await api('PUT', '/api/admin/env-colors', picked);
+            m.close();
+            await load();
+            toast('환경 색상을 바꿨습니다.');
+          }),
+      },
+    ],
+  });
+}
+
+function linkForm(l) {
+  const title = h('input', { type: 'text', maxlength: 100, placeholder: '예: RDI 사이트', value: l ? l.title : '' });
+  const desc = h('input', { type: 'text', maxlength: 300, value: l ? l.description : '' });
+  const inputs = Object.keys(ENV).map((env) => {
+    const x = (l && l.sites.find((s) => s.env === env)) || { url: '', note: '' };
+    return { env, url: h('input', { type: 'url', maxlength: 2000, placeholder: 'https://', value: x.url }), note: h('input', { type: 'text', maxlength: 300, value: x.note }) };
+  });
+  const m = openModal({
+    title: l ? '사이트 수정' : '사이트 추가',
+    guard: true,
+    wide: true,
+    body: textForm(
+      field('사이트 이름', title, '「운영」, 「개발」은 빼고 서비스 이름만 적으세요.', true),
+      field('설명', desc, '운영과 개발에 공통인 내용 (선택)'),
+      h('p', { class: 'hint' }, '아래 주소는 하나 이상 입력하세요. 운영·개발 구분이 없는 사이트는 「구분 없음」에 적습니다.'),
+      inputs.map((x) => h('div', { class: 'row', role: 'group', 'aria-label': ENV[x.env] }, field([envBadge(x.env) || ENV[''], ' 주소'], x.url), field([envBadge(x.env) || ENV[''], ' 메모'], x.note)))
+    ),
+    actions: [
+      { label: '취소', onclick: () => void m.cancel() },
+      {
+        label: '저장',
+        kind: 'primary',
+        onclick: (btn) =>
+          run(btn, async () => {
+            const lost = inputs.find((x) => x.note.value.trim() && !x.url.value.trim());
+            if (lost) throw new Error(ENV[lost.env] + ' 메모를 저장하려면 주소도 입력하세요.');
+            const sites = inputs.filter((x) => x.url.value.trim()).map((x) => ({ env: x.env, url: fullUrl(x.url.value), note: x.note.value }));
+            const body = { title: title.value, sites, description: desc.value, rev: l ? l.rev : undefined };
             await (l ? api('PUT', '/api/admin/links/' + l.id, body) : api('POST', '/api/admin/links', body));
             m.close();
             await load();
@@ -1822,13 +2022,13 @@ async function copyText(text) {
   toast('복사했습니다.');
 }
 
-// 엑셀 클립보드(탭 구분) 해석. 줄바꿈이 든 칸은 따옴표로 묶여 오므로 한 칸으로 합친다.
+// 엑셀 클립보드(탭 구분) 해석. 줄바꿈이 든 칸은 따옴표로 묶여 오며, 줄바꿈을 그대로 둔 채 한 칸에 넣는다.
 function parseClipboard(text) {
   const rows = [[]];
   const re = /(?:"((?:[^"]|"")*)"(?=[\t\n]|$)|([^\t\n]*))(\t|\n|$)/gy;
   let m;
   while ((m = re.exec(text))) {
-    rows[rows.length - 1].push((m[1] !== undefined ? m[1].replace(/""/g, '"').replace(/\s*\n\s*/g, ' ') : m[2]).trim());
+    rows[rows.length - 1].push((m[1] !== undefined ? m[1].replace(/""/g, '"') : m[2]).trim());
     if (m[3] === '') break;
     if (m[3] === '\n') rows.push([]);
   }
@@ -1850,7 +2050,7 @@ function downloadCsv(s, rows) {
 
 function settingsPage(id) {
   const s = state.sheets.find((x) => x.id === id) || state.sheets[0];
-  const head = pageHead('설정값', '서비스별 경로와 코드를 확인합니다.', state.admin && h('button', { class: 'btn primary', onclick: () => sheetForm(null) }, '+ 탭 추가'));
+  const head = pageHead(menuName('settings'), menuDesc('settings'), state.admin && h('button', { class: 'btn primary', onclick: () => sheetForm(null) }, '+ 탭 추가'));
   if (!s && !state.admin)
     return h(
       'section',
@@ -2035,10 +2235,11 @@ function sheetEditor(s, old) {
     update(`[data-col="${Math.min(j, columns.length - 1)}"]`);
   };
 
-  // 엑셀에서 복사한 여러 칸을 붙여 넣으면 해당 칸부터 차례로 채운다
+  // 엑셀에서 복사한 여러 칸을 붙여 넣으면 해당 칸부터 차례로 채운다.
+  // 표가 아닌 여러 줄 글(메모장 등)은 나누지 않고 그 칸에 줄바꿈째 넣는다
   const paste = (e, i, j) => {
     const text = e.clipboardData.getData('text/plain').replace(/\r\n?/g, '\n').replace(/\n$/, '');
-    if (!/[\t\n]/.test(text)) return;
+    if (!text.includes('\t') && !(text.includes('\n') && /<table/i.test(e.clipboardData.getData('text/html')))) return;
     e.preventDefault();
     let cut = false;
     parseClipboard(text).forEach((line, y) => {
@@ -2052,11 +2253,18 @@ function sheetEditor(s, old) {
     update(`[data-cell="${i}:${j}"]`);
     if (cut) toast('표보다 큰 내용은 넣지 못했습니다. 열을 먼저 추가한 뒤 다시 붙여 넣으세요.', true);
   };
+  // Enter 는 칸 안에서 줄바꿈, Ctrl+Enter 는 아래 행으로 이동
   const cellKey = (e, i, j) => {
-    if (e.key !== 'Enter' || e.isComposing) return;
+    if (e.key !== 'Enter' || !(e.ctrlKey || e.metaKey) || e.isComposing) return;
     e.preventDefault();
     if (i + 1 < rows.length) focusOn(`[data-cell="${i + 1}:${j}"]`);
     else newRow();
+  };
+
+  const lineCount = (v) => v.split('\n').length;
+  const typeCell = (e, i, j) => {
+    rows[i][j] = e.target.value;
+    e.target.rows = lineCount(e.target.value); // 줄 수만큼 칸을 늘린다
   };
 
   const draw = () => {
@@ -2098,7 +2306,7 @@ function sheetEditor(s, old) {
                 tool('▼', `${i + 1}번째 행을 아래로`, i === rows.length - 1, () => (swap(rows, i, i + 1), update(`[data-cell="${i + 1}:0"]`))),
                 tool('삭제', `${i + 1}번째 행 삭제`, false, () => (rows.splice(i, 1), rows.length || addRow(), update(`[data-cell="${Math.min(i, rows.length - 1)}:0"]`)), { class: 'btn small move danger-text' })
               ),
-              r.map((v, j) => h('td', {}, h('input', { type: 'text', maxlength: 2000, value: v, title: v, 'aria-label': `${i + 1}번째 행 ${columns[j] || j + 1 + '번째 열'}`, 'data-cell': `${i}:${j}`, oninput: (e) => (rows[i][j] = e.target.value), onpaste: (e) => paste(e, i, j), onkeydown: (e) => cellKey(e, i, j) })))
+              r.map((v, j) => h('td', {}, h('textarea', { rows: lineCount(v), wrap: 'off', maxlength: 2000, value: v, title: v, 'aria-label': `${i + 1}번째 행 ${columns[j] || j + 1 + '번째 열'}`, 'data-cell': `${i}:${j}`, oninput: (e) => typeCell(e, i, j), onpaste: (e) => paste(e, i, j), onkeydown: (e) => cellKey(e, i, j) })))
             )
           )
         )
@@ -2114,7 +2322,7 @@ function sheetEditor(s, old) {
     wide: 'xl',
     guard: true,
     body: [
-      h('div', { class: 'sheet-tools' }, h('button', { class: 'btn small', type: 'button', onclick: newRow }, '+ 행 추가'), h('button', { class: 'btn small', type: 'button', onclick: newColumn }, '+ 열 추가'), h('span', { class: 'hint' }, '엑셀에서 여러 칸을 복사해 붙여 넣을 수 있습니다. 「저장」을 눌러야 반영되고, 빈 행은 저장되지 않습니다.')),
+      h('div', { class: 'sheet-tools' }, h('button', { class: 'btn small', type: 'button', onclick: newRow }, '+ 행 추가'), h('button', { class: 'btn small', type: 'button', onclick: newColumn }, '+ 열 추가'), h('span', { class: 'hint' }, '칸 안에서 Enter를 누르면 줄이 바뀌고, Ctrl+Enter를 누르면 아래 행으로 이동합니다. 엑셀에서 여러 칸을 복사해 붙여 넣을 수 있습니다. 「저장」을 눌러야 반영되고, 빈 행은 저장되지 않습니다.')),
       box,
     ],
     actions: [
@@ -2150,16 +2358,31 @@ const attachmentList = (files) =>
   h('ul', { class: 'attachments' }, files.map((f) => h('li', {}, h('a', { href: fileUrl(f, true), download: dlName(f) }, f.name), h('span', { class: 'muted' }, ' ' + fmtSize(f.size)))));
 
 const noticeOpen = new Map(); // 펼치거나 접은 상태를 다시 그린 뒤에도 유지한다
+let noticeQuery = '';
 function noticesPage() {
-  const now = state.notices.filter((n) => n.status !== 'ended');
-  const past = state.notices.filter((n) => n.status === 'ended');
-  const few = now.length <= 3;
+  const box = h('div', {});
+  const draw = () => {
+    const words = (state.notices.length ? noticeQuery : '').normalize('NFC').toLowerCase().split(/\s+/).filter(Boolean);
+    const list = state.notices.filter((n) => words.every((w) => [n.title, n.body, ...n.attachments.map((f) => f.name)].join('\n').normalize('NFC').toLowerCase().includes(w)));
+    const now = list.filter((n) => n.status !== 'ended');
+    const past = list.filter((n) => n.status === 'ended');
+    const few = now.length <= 3;
+    box.replaceChildren(
+      ...[
+        now.length ? noticeList(now, (_n, i) => few || i === 0) : words.length ? !past.length && emptyBox('검색 결과가 없습니다.', '다른 검색어로 찾아보세요.') : emptyBox('게시 중인 공지가 없습니다.'),
+        past.length > 0 && h('h2', { class: 'past-head' }, '지난 공지', h('span', { class: 'muted' }, ` ${past.length}건`)),
+        past.length > 0 && noticeList(past, () => false),
+      ].filter(Boolean)
+    );
+  };
+  const search = h('input', { type: 'search', placeholder: '제목, 내용, 첨부파일명 검색', 'aria-label': '공지 검색', value: noticeQuery, oninput: () => ((noticeQuery = search.value), draw()) });
+  draw();
   return h(
     'section',
     {},
-    pageHead('공지사항', '서비스 변경, 점검 등 주요 소식을 안내합니다.', state.admin && h('button', { class: 'btn primary', onclick: () => noticeForm(null) }, '+ 공지 등록')),
-    now.length ? noticeList(now, (_n, i) => few || i === 0) : emptyBox('게시 중인 공지가 없습니다.'),
-    past.length > 0 && [h('h2', { class: 'past-head' }, '지난 공지', h('span', { class: 'muted' }, ` ${past.length}건`)), noticeList(past, () => false)]
+    pageHead(menuName('notices'), menuDesc('notices'), state.admin && h('button', { class: 'btn primary', onclick: () => noticeForm(null) }, '+ 공지 등록')),
+    state.notices.length > 0 && h('div', { class: 'list-tools' }, search),
+    box
   );
 }
 
@@ -2300,35 +2523,406 @@ function showPopups(onlyNew) {
   });
 }
 
+// ------------------------------------------------------------ 문의·개선 의견
+const INQUIRY_KIND = { question: '문의', improve: '개선 의견', bug: '오류 신고' };
+const INQUIRY_STATUS = { new: ['접수', 'warn'], progress: ['확인 중', 'version'], done: ['완료', 'ok'] };
+const PRIVACY_NOTE = '고객 이름, 주민등록번호, 계좌·카드번호 같은 개인정보는 적지 마세요.';
+
+// 로그인이 없으므로 이 브라우저에서 보낸 문의의 접수번호를 기억해 두고 답변을 보여준다
+const INQUIRY_KEY = 'aocr-inquiries'; // [{ code, seen: 마지막으로 확인한 updatedAt }]
+let mine = []; // 서버에서 받은 내 문의
+const savedInquiries = () => {
+  try {
+    const list = JSON.parse(localStorage.getItem(INQUIRY_KEY) || '[]');
+    return Array.isArray(list) ? list.filter((x) => x && typeof x.code === 'string') : [];
+  } catch {
+    return [];
+  }
+};
+const saveInquiries = (list) => localStorage.setItem(INQUIRY_KEY, JSON.stringify(list.slice(0, 50)));
+const rememberInquiry = (q) => saveInquiries([{ code: q.code, seen: q.updatedAt }, ...savedInquiries().filter((x) => x.code !== q.code)]);
+const freshInquiries = () => {
+  const seen = new Map(savedInquiries().map((x) => [x.code, x.seen]));
+  return mine.filter((q) => seen.has(q.code) && seen.get(q.code) !== q.updatedAt);
+};
+async function loadMine() {
+  const codes = savedInquiries().map((x) => x.code);
+  mine = codes.length ? (await api('POST', '/api/inquiries/lookup', { codes })).items : [];
+  drawTabCounts();
+}
+
+// 메뉴 옆 숫자: 사용자에게는 확인하지 않은 답변, 관리자에게는 처리하지 않은 문의
+function drawTabCounts() {
+  const set = (href, n, label) => {
+    const a = document.querySelector('#tabs a[href="' + href + '"]');
+    if (!a) return;
+    a.querySelectorAll('.count').forEach((el) => el.remove());
+    if (n > 0) a.append(h('span', { class: 'count', title: label }, n > 99 ? '99+' : n, h('span', { class: 'sr-only' }, ' ' + label)));
+  };
+  set('#/support', freshInquiries().length, '새 답변');
+  set('#/admin', state.admin ? state.newInquiries : 0, '새 문의');
+}
+
+const messageList = (q) =>
+  h(
+    'ol',
+    { class: 'messages' },
+    q.messages.map((x) => h('li', { class: x.from }, h('div', { class: 'message-head' }, h('b', {}, x.from === 'admin' ? '답변' : '문의'), h('span', { class: 'muted' }, fmtDate(x.at))), h('p', {}, x.text)))
+  );
+const statusBadge = (q) => h('span', { class: 'badge ' + INQUIRY_STATUS[q.status][1] }, INQUIRY_STATUS[q.status][0]);
+
+let faqQuery = '';
+const openItems = new Map(); // 펼친 문의·질문. 다시 그린 뒤에도 유지한다
+const foldable = (key, open, summary, ...content) => h('details', { class: 'card-main', open: (openItems.has(key) ? openItems.get(key) : open) ? '' : null, ontoggle: (e) => openItems.set(key, e.currentTarget.open) }, h('summary', {}, summary), content);
+
+function supportPage() {
+  const mineBox = h('div', {});
+  let fresh = new Set();
+  const drawMine = () => {
+    const known = new Set(savedInquiries().map((x) => x.code));
+    const list = mine.filter((q) => known.has(q.code));
+    mineBox.replaceChildren(
+      list.length
+        ? h(
+            'div',
+            { class: 'stack' },
+            list.map((q) =>
+              h(
+                'article',
+                { class: 'card notice' },
+                foldable(
+                  'q' + q.code,
+                  fresh.has(q.code),
+                  [
+                    h('div', { class: 'card-top' }, h('h2', {}, q.title), fresh.has(q.code) && h('span', { class: 'badge new' }, '새 소식'), statusBadge(q)),
+                    h('div', { class: 'card-meta' }, [INQUIRY_KIND[q.kind], q.guideTitle, fmtDate(q.createdAt) + ' 접수'].filter(Boolean).join(' · ')),
+                  ],
+                  messageList(q),
+                  h('div', { class: 'message-tools' }, h('span', { class: 'muted' }, '접수번호 ', h('b', {}, q.code)), h('button', { class: 'btn small', type: 'button', onclick: () => copyText(q.code) }, '번호 복사'), h('button', { class: 'btn small', type: 'button', onclick: () => followUp(q) }, '이어서 쓰기'))
+                )
+              )
+            )
+          )
+        : emptyBox('이 브라우저에서 보낸 문의가 없습니다.', '다른 PC에서 보낸 문의는 아래에 접수번호를 넣어 확인하세요.')
+    );
+  };
+  // 새 답변을 표시한 뒤 확인한 것으로 바꾼다
+  const update = () => {
+    fresh = new Set(freshInquiries().map((q) => q.code));
+    drawMine();
+    const now = new Map(mine.map((q) => [q.code, q.updatedAt]));
+    saveInquiries(savedInquiries().map((x) => ({ ...x, seen: now.get(x.code) || x.seen })));
+    drawTabCounts();
+  };
+  update();
+  loadMine().then(() => {
+    if (!mineBox.isConnected) return;
+    if (freshInquiries().length || mineBox.querySelectorAll('article').length !== mine.length) update();
+  }, (err) => mineBox.isConnected && toast(err.message, true));
+
+  const code = h('input', { type: 'text', maxlength: 20, placeholder: '예: ABCD-EFGH-JKMN', 'aria-label': '접수번호', autocomplete: 'off' });
+  const find = h('button', { class: 'btn', type: 'submit' }, '조회');
+  const lookup = h(
+    'form',
+    {
+      class: 'list-tools lookup',
+      onsubmit: (e) => {
+        e.preventDefault();
+        run(find, async () => {
+          if (!code.value.trim()) throw new Error('접수번호를 입력하세요.');
+          const [q] = (await api('POST', '/api/inquiries/lookup', { codes: [code.value] })).items;
+          if (!q) throw new Error('접수번호에 맞는 문의가 없습니다. 번호를 다시 확인하세요.');
+          rememberInquiry(q);
+          openItems.set('q' + q.code, true);
+          await loadMine();
+          update();
+          code.value = '';
+          toast('문의를 찾았습니다.');
+        });
+      },
+    },
+    h('span', { class: 'muted' }, '다른 PC에서 보낸 문의'),
+    code,
+    find
+  );
+
+  const faqBox = h('div', {});
+  const drawFaqs = () => {
+    const words = faqQuery.normalize('NFC').toLowerCase().split(/\s+/).filter(Boolean);
+    const list = state.faqs.filter((f) => words.every((w) => (f.question + '\n' + f.answer).normalize('NFC').toLowerCase().includes(w)));
+    faqBox.replaceChildren(
+      list.length
+        ? h(
+            'div',
+            { class: 'stack' },
+            list.map((f) =>
+              h(
+                'article',
+                { class: 'card notice' },
+                foldable('f' + f.id, false, h('div', { class: 'card-top' }, h('h2', {}, f.question)), markdown(f.answer)),
+                state.admin &&
+                  h(
+                    'div',
+                    { class: 'admin-bar' },
+                    !words.length && [[-1, '▲', '위로'], [1, '▼', '아래로']].map(([step, icon, label]) => h('button', { class: 'btn small move', type: 'button', 'data-move': f.id + ':' + step, 'aria-label': '「' + f.question + '」 ' + label, title: label, disabled: !state.faqs[state.faqs.indexOf(f) + step], onclick: () => moveItem('faqs', f, state.faqs, step) }, icon)),
+                    h('button', { class: 'btn small', onclick: () => faqForm(f) }, '수정'),
+                    h('button', { class: 'btn small danger-text', onclick: () => deleteItem('faqs', { ...f, title: f.question }, '자주 묻는 질문') }, '삭제')
+                  )
+              )
+            )
+          )
+        : emptyBox(words.length ? '검색 결과가 없습니다.' : '등록된 질문이 없습니다.', words.length ? '찾는 내용이 없으면 「문의 남기기」로 알려 주세요.' : '')
+    );
+  };
+  const search = h('input', { type: 'search', placeholder: '질문, 답변 검색', 'aria-label': '자주 묻는 질문 검색', value: faqQuery, oninput: () => ((faqQuery = search.value), drawFaqs()) });
+  if (!state.faqs.length) faqQuery = '';
+  drawFaqs();
+
+  return h(
+    'section',
+    {},
+    pageHead(menuName('support'), menuDesc('support'), h('button', { class: 'btn primary', onclick: () => inquiryForm() }, '+ 문의 남기기')),
+    state.admin && h('p', { class: 'note' }, h('a', { href: '#/admin/inquiries' }, '접수된 문의 처리하기' + (state.newInquiries ? ' (새 문의 ' + state.newInquiries + '건)' : '') + ' →')),
+    (state.faqs.length > 0 || state.admin) && [
+      h('div', { class: 'admin-section-head' }, h('h2', {}, '자주 묻는 질문'), state.admin && h('button', { class: 'btn small', onclick: () => faqForm(null) }, '+ 질문 추가')),
+      state.faqs.length > 0 && h('div', { class: 'list-tools' }, search),
+      faqBox,
+    ],
+    h('h2', { class: 'past-head' }, '내 문의'),
+    mineBox,
+    lookup
+  );
+}
+
+const textForm = (...rows) => h('form', { class: 'form', onsubmit: (e) => e.preventDefault() }, rows);
+
+// guide: 가이드 화면에서 열면 그 가이드를 미리 골라 둔다
+function inquiryForm(guide) {
+  const kind = h('select', {}, Object.entries(INQUIRY_KIND).map(([k, v]) => h('option', { value: k }, v)));
+  const target = h('select', {}, h('option', { value: '' }, '선택 안 함'), Object.keys(CATEGORY).map((c) => h('optgroup', { label: CATEGORY[c] }, state.guides.filter((g) => g.category === c && g.current).map((g) => h('option', { value: g.id }, g.title)))));
+  target.value = guide ? guide.id : '';
+  const title = h('input', { type: 'text', maxlength: 100 });
+  const body = h('textarea', { rows: 7, maxlength: 3000 });
+  const m = openModal({
+    title: '문의 남기기',
+    guard: true,
+    body: textForm(
+      h('div', { class: 'row' }, field('종류', kind), field('관련 가이드', target, '선택')),
+      field('제목', title, null, true),
+      field('내용', body, '오류라면 어떤 화면에서 무엇을 했을 때 생겼는지 적어 주세요.', true),
+      h('p', { class: 'note' }, PRIVACY_NOTE + ' 보내는 사람의 이름이나 연락처는 받지 않습니다.')
+    ),
+    actions: [
+      { label: '취소', onclick: () => void m.cancel() },
+      {
+        label: '보내기',
+        kind: 'primary',
+        onclick: (btn) =>
+          run(btn, async () => {
+            const q = await api('POST', '/api/inquiries', { kind: kind.value, guideId: target.value, title: title.value, body: body.value });
+            rememberInquiry(q);
+            mine = [q, ...mine];
+            m.close();
+            inquirySent(q);
+            if (state.admin) await load();
+            else if (currentRoute().name === 'support') render(true);
+          }),
+      },
+    ],
+  });
+}
+
+function inquirySent(q) {
+  const m = openModal({
+    title: '문의를 접수했습니다',
+    body: [
+      defs([['접수번호', h('b', { class: 'receipt' }, q.code)], ['제목', q.title]]),
+      h('p', {}, menuText('답변이 등록되면 「문의·개선」 메뉴에 숫자가 표시됩니다. 다른 PC나 브라우저에서 확인하려면 접수번호가 필요하니 따로 적어 두세요.')),
+    ],
+    actions: [
+      { label: '번호 복사', onclick: () => void copyText(q.code) },
+      { label: '확인', kind: 'primary', onclick: () => m.close() },
+    ],
+  });
+}
+
+function followUp(q) {
+  const body = h('textarea', { rows: 6, maxlength: 3000 });
+  const m = openModal({
+    title: '이어서 쓰기 — ' + q.title,
+    guard: true,
+    body: textForm(field('내용', body, PRIVACY_NOTE, true)),
+    actions: [
+      { label: '취소', onclick: () => void m.cancel() },
+      {
+        label: '보내기',
+        kind: 'primary',
+        onclick: (btn) =>
+          run(btn, async () => {
+            const next = await api('POST', '/api/inquiries/reply', { code: q.code, text: body.value });
+            rememberInquiry(next);
+            mine = mine.map((x) => (x.code === next.code ? next : x));
+            openItems.set('q' + q.code, true);
+            m.close();
+            render(true);
+            toast('보냈습니다.');
+          }),
+      },
+    ],
+  });
+}
+
+function faqForm(f, preset = {}) {
+  const question = h('input', { type: 'text', maxlength: 200, value: f ? f.question : preset.question || '' });
+  const answer = h('textarea', { rows: 8, maxlength: 5000 }, f ? f.answer : preset.answer || '');
+  const m = openModal({
+    title: f ? '자주 묻는 질문 수정' : '자주 묻는 질문 추가',
+    guard: true,
+    body: textForm(field('질문', question, null, true), field('답변', answer, '모든 사용자에게 공개됩니다. 특정 사람이나 업무 건을 알아볼 수 있는 내용은 빼 주세요.', true)),
+    actions: [
+      { label: '취소', onclick: () => void m.cancel() },
+      {
+        label: '저장',
+        kind: 'primary',
+        onclick: (btn) =>
+          run(btn, async () => {
+            const body = { question: question.value, answer: answer.value, rev: f ? f.rev : undefined };
+            await (f ? api('PUT', '/api/admin/faqs/' + f.id, body) : api('POST', '/api/admin/faqs', body));
+            m.close();
+            await load();
+            toast('저장했습니다.');
+          }),
+      },
+    ],
+  });
+  if (preset.question) m.dirty = true;
+}
+
+// 관리 탭: 접수된 문의
+const inquiryView = { q: '', status: 'open' };
+function inquiryPanel() {
+  return lazyBox('/api/admin/inquiries', ({ items, keepDays }) => {
+    const box = h('div', {});
+    const count = h('span', { class: 'muted', role: 'status' });
+    const filters = { open: '처리할 문의', new: '접수', progress: '확인 중', done: '완료', all: '전체' };
+    let list = [];
+    const draw = () => {
+      const words = inquiryView.q.normalize('NFC').toLowerCase().split(/\s+/).filter(Boolean);
+      list = items.filter((q) => {
+        if (inquiryView.status === 'open' ? q.status === 'done' : inquiryView.status !== 'all' && q.status !== inquiryView.status) return false;
+        const text = ['#' + q.no, q.title, q.guideTitle, q.memo, ...q.messages.map((x) => x.text)].join('\n').normalize('NFC').toLowerCase();
+        return words.every((w) => text.includes(w));
+      });
+      count.textContent = list.length + '건';
+      const rows = list.map((q) =>
+        h(
+          'tr',
+          {},
+          h('td', { class: 'nowrap' }, '#' + q.no),
+          h('td', { class: 'nowrap' }, INQUIRY_KIND[q.kind]),
+          h('td', { class: 'title-cell' }, q.title, q.guideTitle && h('div', { class: 'muted' }, q.guideTitle)),
+          h('td', { class: 'nowrap' }, statusBadge(q)),
+          h('td', { class: 'nowrap' }, fmtDate(q.createdAt)),
+          h('td', { class: 'nowrap' }, fmtDate(q.updatedAt)),
+          h('td', { class: 'right actions' }, h('button', { class: 'btn small', onclick: () => inquiryDialog(q) }, '답변·처리'), h('button', { class: 'btn small danger-text', onclick: () => deleteItem('inquiries', { ...q, title: '#' + q.no + ' ' + q.title }, '문의') }, '삭제'))
+        )
+      );
+      box.replaceChildren(rows.length ? adminTable(['번호', '종류', '제목', '상태', '접수', '최근 변경', '작업'], rows) : emptyBox(words.length ? '검색 결과가 없습니다.' : inquiryView.status === 'open' ? '처리할 문의가 없습니다.' : '문의가 없습니다.'));
+    };
+    const search = h('input', { type: 'search', placeholder: '번호, 제목, 내용 검색', 'aria-label': '문의 검색', value: inquiryView.q, oninput: () => ((inquiryView.q = search.value), draw()) });
+    const status = h('select', { 'aria-label': '처리 상태', onchange: () => ((inquiryView.status = status.value), draw()) }, Object.entries(filters).map(([k, v]) => h('option', { value: k }, v)));
+    status.value = inquiryView.status;
+    const csv = () =>
+      downloadCsv(
+        { title: '문의 목록', columns: ['번호', '종류', '제목', '관련 가이드', '상태', '접수', '최근 변경', '주고받은 내용', '관리자 메모'] },
+        list.map((q) => ['#' + q.no, INQUIRY_KIND[q.kind], q.title, q.guideTitle, INQUIRY_STATUS[q.status][0], fmtDate(q.createdAt), fmtDate(q.updatedAt), q.messages.map((x) => '[' + (x.from === 'admin' ? '답변' : '문의') + ' ' + fmtDate(x.at) + '] ' + x.text).join('\n'), q.memo])
+      );
+    draw();
+    return adminBlock(
+      '문의',
+      items.length,
+      null,
+      h('p', { class: 'muted block-hint' }, '보낸 사람은 접수번호로 답변을 확인합니다. 완료된 문의는 ' + keepDays + '일 뒤 자동으로 지워집니다.'),
+      items.length > 0 && h('div', { class: 'list-tools' }, status, search, count, h('button', { class: 'btn small', type: 'button', onclick: csv }, '엑셀용 파일(CSV) 받기')),
+      box
+    );
+  });
+}
+
+function inquiryDialog(q) {
+  const reply = h('textarea', { rows: 5, maxlength: 3000 });
+  const status = h('select', {}, Object.entries(INQUIRY_STATUS).map(([k, [v]]) => h('option', { value: k }, v)));
+  status.value = q.status;
+  const memo = h('textarea', { rows: 2, maxlength: 1000 }, q.memo);
+  // 답변을 쓰면 완료로 바꿔 둔다. 직접 고른 상태는 건드리지 않는다
+  let picked = false;
+  status.addEventListener('change', () => (picked = true));
+  reply.addEventListener('input', () => picked || (status.value = reply.value.trim() ? 'done' : q.status));
+  const answers = q.messages.filter((x) => x.from === 'admin');
+  const toFaq = () => {
+    const answer = reply.value.trim() || (answers.length ? answers[answers.length - 1].text : '');
+    faqForm(null, { question: q.title, answer });
+  };
+  const m = openModal({
+    title: '문의 #' + q.no + ' — ' + q.title,
+    wide: true,
+    guard: true,
+    body: [
+      h('p', { class: 'muted' }, [INQUIRY_KIND[q.kind], q.guideTitle && '관련 가이드: ' + q.guideTitle].filter(Boolean).join(' · ')),
+      messageList(q),
+      textForm(field('답변', reply, '문의한 사람에게 보입니다.'), h('div', { class: 'row' }, field('처리 상태', status), field('관리자 메모', memo, '관리자에게만 보입니다.'))),
+    ],
+    footLeft: h('button', { class: 'btn foot-left', type: 'button', onclick: toFaq }, '자주 묻는 질문으로 등록'),
+    actions: [
+      { label: '취소', onclick: () => void m.cancel() },
+      {
+        label: '저장',
+        kind: 'primary',
+        onclick: (btn) =>
+          run(btn, async () => {
+            await api('PUT', '/api/admin/inquiries/' + q.id, { rev: q.rev, reply: reply.value, status: status.value, memo: memo.value });
+            m.close();
+            await load();
+            toast(reply.value.trim() ? '답변을 등록했습니다.' : '저장했습니다.');
+          }),
+      },
+    ],
+  });
+}
+
 // ------------------------------------------------------------ 도움말
 function helpDialog() {
-  const section = (title, rows) => h('section', { class: 'help' }, h('h3', {}, title), h('dl', {}, rows.map(([q, a]) => [h('dt', {}, q), h('dd', {}, a)])));
+  const section = (title, rows) => h('section', { class: 'help' }, h('h3', {}, title), h('dl', {}, rows.map(([q, a]) => [h('dt', {}, q), h('dd', {}, menuText(a))])));
   const m = openModal({
     title: '도움말',
     wide: true,
     body: [
       section('가이드 보기', [
-        ['찾기', '「홈」의 검색창에 단어를 입력하면 가이드, 공지, 관련 사이트, 설정값을 한 번에 찾습니다. 문서 본문은 검색되지 않습니다.'],
+        ['찾기', '가이드, 「공지사항」, 「설정값」 화면의 검색창에 단어를 입력하세요. 가이드는 제목, 설명, 파일명으로 찾으며 문서 본문은 검색되지 않습니다.'],
         ['내려받기', '가이드를 열고 「전체 다운로드」를 누르면 본문과 붙임 파일이 압축 파일(ZIP) 하나로 저장됩니다. 받은 파일을 마우스 오른쪽 버튼으로 눌러 「압축 풀기」를 한 뒤 여세요.'],
         ['받은 파일 위치', '보통 내 PC의 「다운로드」 폴더에 저장됩니다. 파일 이름은 가이드 제목으로 시작합니다.'],
         ['문서가 보이지 않을 때', '「새 창에서 열기」나 다운로드를 이용하세요. 화면 전체가 이상하면 크롬(Chrome)이나 엣지(Edge) 최신 버전으로 접속하세요.'],
         state.sheets.length > 0 && ['설정값 복사', '「설정값」 메뉴의 표에서 값 옆의 「복사」를 누르면 그대로 붙여 넣을 수 있습니다.'],
         ['다른 사람에게 알려주기', '가이드를 열고 「주소 복사」를 누른 뒤 메신저나 메일에 붙여 넣으세요.'],
         ['공지 다시 보기', '팝업을 닫았어도 「공지사항」 메뉴에서 다시 볼 수 있습니다. 기간이 끝난 공지는 아래쪽 「지난 공지」에 있습니다.'],
-        state.contacts.items.length > 0 && ['문의하기', '화면 맨 아래의 「담당자」에서 연락처를 확인하세요.'],
+        ['문의하거나 개선 의견 보내기', '「문의·개선」 메뉴의 「+ 문의 남기기」나 가이드 화면의 「이 가이드 문의하기」를 누르세요. 답변도 「문의·개선」 메뉴에서 확인합니다. 다른 PC에서 볼 때는 접수번호가 필요합니다.'],
+        state.contacts.items.length > 0 && ['급하게 문의할 때', '화면 맨 아래의 「담당자」에서 연락처를 확인하세요.'],
       ].filter(Boolean)),
       state.admin &&
         section('관리자', [
           ['새 가이드 올리기', '「관리」 → 「+ 가이드 추가」에서 제목을 입력하고 파일을 고른 뒤 「게시」를 누르세요.'],
-          ['내용이 바뀌었을 때', '「새 버전」으로 새 파일을 올리세요. 이전 파일은 사용자에게 보이지 않지만 보관됩니다.'],
+          ['내용이 바뀌었을 때', '「새 버전」으로 새 파일을 올리세요. 직전 버전 하나는 되돌릴 수 있게 보관되고, 그보다 오래된 버전은 휴지통으로 이동합니다.'],
           ['잘못 올렸을 때', '「버전 관리」에서 이전 버전의 「이 버전으로 되돌리기」를 누르면 바로 바뀝니다.'],
+          ['관련 사이트 등록하기', '「관련 사이트」 → 「+ 사이트 추가」에서 서비스 하나에 운영·개발·검증 주소를 함께 넣으세요. 「환경 색상」에서 환경별 색을 바꿀 수 있습니다.'],
+          ['문의에 답변하기', '「관리」 → 「문의」에서 「답변·처리」를 누르세요. 여러 사람이 궁금해할 내용은 「자주 묻는 질문으로 등록」으로 공개할 수 있습니다.'],
+          ['메뉴 이름 바꾸기', '「관리」 → 「메뉴 이름」에서 위쪽 메뉴의 이름과 설명을 바꿀 수 있습니다. 비워 두면 기본 이름으로 돌아갑니다.'],
           ['담당자 바꾸기', '「관리」 → 「담당자」에서 팀, 이름, 전화번호를 여러 명 등록하고 순서를 바꿀 수 있습니다. 모든 화면 맨 아래에 표시됩니다.'],
           ['얼마나 쓰는지 확인하기', '「관리」 → 「이용 현황」에서 가이드별 조회·다운로드 수를 볼 수 있습니다.'],
           ['잠시 숨기기', '「수정」에서 「사용자 화면에 공개」를 끄세요.'],
           ['잘못 삭제했을 때', '「관리」 → 「휴지통」에서 「복원」을 누르세요. 삭제한 지 30일이 지나면 자동으로 지워집니다.'],
           ['백업하기', '「관리」 → 「백업·배포」에서 「전체 백업 받기」를 누르고, 받은 파일을 다른 곳에 보관하세요. 한 달에 한 번 이상 권합니다.'],
-          ['누가 바꿨는지 확인하기', '「관리」 → 「작업 기록」에서 시각과 접속 IP를 볼 수 있습니다.'],
-          ['설정값 관리하기', '「설정값」 → 「표 수정」에서 행(서비스)과 열(항목)을 추가하세요. 엑셀에서 복사해 붙여 넣을 수도 있습니다.'],
+          ['누가 바꿨는지 확인하기', '「관리」 → 「작업 기록」에서 시각, 작업자, 접속 IP를 볼 수 있습니다.'],
+          ['설정값 관리하기', '「설정값」 → 「표 수정」에서 행(서비스)과 열(항목)을 추가하세요. 칸 안에서 Enter를 누르면 여러 줄로 입력할 수 있습니다. 엑셀에서 복사해 붙여 넣을 수도 있습니다.'],
           ['설정값을 잘못 저장했을 때', '「설정값」 → 「이전 내용」에서 저장하기 전 표를 불러온 뒤 「저장」을 누르세요.'],
           ['사용자 화면 확인하기', '오른쪽 위 「사용자 화면 보기」를 누르면 일반 사용자에게 보이는 그대로 볼 수 있습니다. 로그아웃하지 않아도 됩니다.'],
           ['공지 띄우기', '「+ 공지 등록」에서 기간을 정하면 그 기간에만 보입니다. 팝업으로 띄울지도 고를 수 있습니다. 바로 내리려면 「게시 종료」를 누르세요. 이때는 「지난 공지」에도 남지 않습니다.'],
@@ -2351,6 +2945,7 @@ function sessionExpired() {
 function loginDialog(message) {
   loginOpen = true;
   const pw = h('input', { type: 'password', autocomplete: 'current-password' });
+  const name = h('input', { type: 'text', maxlength: 30, autocomplete: 'off', value: localStorage.getItem('aocr-worker') || '' });
   const m = openModal({
     title: '관리자 로그인',
     onClose: () => (loginOpen = false),
@@ -2359,7 +2954,8 @@ function loginDialog(message) {
       { class: 'form', onsubmit: (e) => e.preventDefault() },
       message && h('p', {}, message),
       field('관리자 비밀번호', pw, MOCK ? `미리보기 모드 비밀번호: ${MOCK.password}` : '가이드·공지·사이트 링크를 등록하고 관리할 수 있습니다.'),
-      showPassword(pw)
+      showPassword(pw),
+      field('작업자 이름', name, '누가 작업했는지 작업 기록에 남습니다.' + (state.idleMinutes ? ` ${state.idleMinutes}분 동안 쓰지 않으면 자동으로 로그아웃됩니다.` : ''), true)
     ),
     actions: [
       { label: '취소', onclick: () => void m.cancel() },
@@ -2368,7 +2964,8 @@ function loginDialog(message) {
         kind: 'primary',
         onclick: (btn) =>
           run(btn, async () => {
-            await api('POST', '/api/admin/login', { password: pw.value });
+            await api('POST', '/api/admin/login', { password: pw.value, name: name.value });
+            localStorage.setItem('aocr-worker', name.value.trim());
             m.close();
             await load();
             toast(message ? '다시 로그인했습니다. 저장을 다시 눌러 주세요.' : '관리자 모드로 전환했습니다. 「관리」 탭에서 전체 목록을 관리할 수 있습니다.');
@@ -2381,7 +2978,7 @@ function loginDialog(message) {
 async function logout() {
   await run(null, async () => {
     await api('POST', '/api/admin/logout', {});
-    if (currentRoute().name === 'admin') location.hash = '#/home';
+    if (currentRoute().name === 'admin') location.hash = '#/user';
     await load();
     toast('로그아웃했습니다.');
   });
@@ -2405,6 +3002,14 @@ window.addEventListener('focus', () => refresh(30000));
 document.addEventListener('visibilitychange', () => refresh(30000));
 setInterval(() => refresh(240000), 300000);
 
+// 관리자가 화면을 쓰고 있는 동안에는 자동 로그아웃되지 않게 1분에 한 번 이하로 서버에 알린다 (긴 글 작성, 큰 파일 업로드)
+let lastInput = 0;
+for (const type of ['pointerdown', 'keydown', 'wheel']) document.addEventListener(type, () => (lastInput = Date.now()), { passive: true });
+setInterval(() => {
+  if (MOCK || !(state.admin || state.previewing)) return;
+  if (Date.now() - lastInput < 65000 || modals.some((m) => m.busy)) fetch('/api/admin/ping', { method: 'POST' }).catch(() => {});
+}, 60000);
+
 // 내려받기를 누르면 어디에 저장되는지 알려준다
 document.addEventListener('click', (e) => {
   const a = e.target.closest && e.target.closest('a[href]');
@@ -2416,7 +3021,12 @@ document.addEventListener('click', (e) => {
 
 function start() {
   load()
-    .then(showPopups)
+    .then(() => {
+      showPopups();
+      if (sessionStorage.getItem('aocr-updated')) toast(`가이드 센터가 v${sessionStorage.getItem('aocr-updated')}(으)로 바뀌어 화면을 새로 열었습니다.`);
+      sessionStorage.removeItem('aocr-updated');
+      loadMine().catch(() => {}); // 확인하지 않은 답변 표시. 실패해도 가이드를 보는 데 지장이 없다
+    })
     .catch((err) => document.getElementById('view').replaceChildren(emptyBox('불러오지 못했습니다.', err.message), h('p', { class: 'retry' }, h('button', { class: 'btn', onclick: start }, '다시 시도'))));
 }
 start();

@@ -1,16 +1,16 @@
 #!/bin/sh
-# Agentic OCR Enterprise 가이드 센터 - 폐쇄망 서버 설치/업데이트 스크립트
+# Agentic OCR 가이드 센터 - 폐쇄망 서버 설치/업데이트 스크립트
 #
 #   ADMIN_PASSWORD='비밀번호' ./run.sh
 #
-# 선택 환경변수: HOST_PORT(기본 8080), MAX_UPLOAD_MB(기본 200)
+# 선택 환경변수: HOST_PORT(기본 8080), MAX_UPLOAD_MB(기본 500), ADMIN_IDLE_MINUTES(기본 30)
 # 다시 실행하면 컨테이너만 새 이미지로 교체되고, 데이터(볼륨)는 그대로 유지된다.
 set -eu
 
 NAME=agentic-ocr-guide
 VOLUME=agentic-ocr-guide-data
 HOST_PORT="${HOST_PORT:-8080}"
-MAX_UPLOAD_MB="${MAX_UPLOAD_MB:-200}"
+MAX_UPLOAD_MB="${MAX_UPLOAD_MB:-500}"
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
 if [ -z "${ADMIN_PASSWORD:-}" ]; then
@@ -40,6 +40,7 @@ podman run -d \
   -p "$HOST_PORT:8080" \
   -e ADMIN_PASSWORD="$ADMIN_PASSWORD" \
   -e MAX_UPLOAD_MB="$MAX_UPLOAD_MB" \
+  -e ADMIN_IDLE_MINUTES="${ADMIN_IDLE_MINUTES:-30}" \
   -v "$VOLUME:/data" \
   "$IMAGE"
 

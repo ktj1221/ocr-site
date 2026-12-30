@@ -1,6 +1,6 @@
 'use strict';
 /*
- * Agentic OCR Enterprise 가이드 센터 - 서버
+ * Agentic OCR 가이드 센터 - 서버
  * Node.js 내장 모듈만 사용한다 (폐쇄망 배포를 위해 외부 의존성 없음).
  */
 const http = require('node:http');
@@ -16,8 +16,11 @@ const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, '..',
 const FILE_DIR = path.join(DATA_DIR, 'files');
 const DB_PATH = path.join(DATA_DIR, 'db.json');
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
-const MAX_UPLOAD = Number(process.env.MAX_UPLOAD_MB || 200) * 1024 * 1024;
+const MAX_UPLOAD = Number(process.env.MAX_UPLOAD_MB || 500) * 1024 * 1024;
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+// 자리를 비운 사이 다른 사람이 쓰지 못하도록 이 시간 동안 쓰지 않으면 로그아웃한다 (0 = 끄기)
+const idleMinutes = Number(process.env.ADMIN_IDLE_MINUTES || 30);
+const SESSION_IDLE_MS = (Number.isFinite(idleMinutes) && idleMinutes >= 0 ? idleMinutes : 30) * 60 * 1000;
 const COOKIE = 'aocr_admin';
 const CATEGORIES = ['user', 'dev'];
 const MAX_ATTACHMENTS = 20; // 가이드 버전 하나에 붙일 수 있는 붙임 파일 수
@@ -26,6 +29,7 @@ const MAX_ATTACHMENTS = 20; // 가이드 버전 하나에 붙일 수 있는 붙�
 const DAY_MS = 24 * 60 * 60 * 1000;
 const KEEP_DELETED_DAYS = 30; // 자동 보관본(14일)보다 길어야 보관본으로 복원할 때 파일이 남아 있다
 const KEEP_DAILY = 14;
+const KEEP_INQUIRY_DAYS = 365; // 완료된 문의를 보관하는 기간
 const KEEP_BEFORE_RESTORE = 5;
 const BACKUP_DIR = path.join(DATA_DIR, 'backups');
 const META_PATH = path.join(DATA_DIR, 'meta.json');
@@ -111,6 +115,20 @@ for (const g of db.guides) for (const v of g.versions) v.attachments = v.attachm
 
 // 화면 맨 아래에 표시하는 담당자
 if (!db.contacts) db.contacts = { rev: 1, items: [] };
+// 문의·개선 의견과 자주 묻는 질문
+if (!db.inquiries) db.inquiries = [];
+if (!db.inquirySeq) db.inquirySeq = 0;
+if (!db.faqs) db.faqs = [];
+// 관련 사이트: 서비스 하나에 환경별 주소(운영·개발·검증, ''=구분 없음)를 함께 담는다
+const ENVS = ['prod', 'dev', 'stg', ''];
+const ENV_COLORS = ['red', 'orange', 'green', 'blue', 'purple', 'gray'];
+const DEFAULT_ENV_COLORS = { rev: 1, prod: 'red', dev: 'green', stg: 'orange' };
+if (!db.envColors) db.envColors = { ...DEFAULT_ENV_COLORS };
+// 메뉴 이름과 설명: 바꾼 것만 담는다. 기본값은 화면(app.js)이 갖고 있다
+const MENU_KEYS = ['user', 'dev', 'notices', 'links', 'settings', 'support'];
+if (!db.menus) db.menus = { rev: 1, items: {} };
+// 주소가 하나뿐이던 때 저장된 사이트 보정. url 은 첫 주소와 같게 두어 이전 버전으로 되돌려도 열리게 한다
+for (const l of [...db.links, ...db.deleted.filter((t) => t.kind === 'link').map((t) => t.item)]) if (!l.sites) l.sites = [{ env: '', url: l.url, note: '' }];
 // 동시 수정 확인(rev)이 없던 때 저장된 항목 보정
 const editable = (kind, item) => (kind === 'guide' ? [item, ...item.versions] : ['notice', 'link', 'version'].includes(kind) ? [item] : []);
 for (const x of [
@@ -199,8 +217,8 @@ function purgeDeleted(t) {
 
 // ---- 작업 기록: 한 줄에 하나씩 덧붙인다. 백업을 복원해도 기록은 그대로 남도록 db.json 과 분리한다
 const clientIp = (req) => String(req.headers['x-real-ip'] || req.socket.remoteAddress || '').replace(/^::ffff:/, '').slice(0, 64); // X-Real-IP 는 ingress-nginx 가 넣는다
-function audit(req, action, target = '', detail = '') {
-  const line = JSON.stringify({ at: nowIso(), ip: req ? clientIp(req) : '시스템', action, target, detail });
+function audit(req, action, target = '', detail = '', who = req ? workerName(req) : '') {
+  const line = JSON.stringify({ at: nowIso(), ip: req ? clientIp(req) : '시스템', who, action, target, detail });
   console.log('[작업] ' + line);
   try {
     if (fs.existsSync(AUDIT_PATH) && fs.statSync(AUDIT_PATH).size > AUDIT_MAX_BYTES) fs.renameSync(AUDIT_PATH, AUDIT_OLD_PATH);
@@ -255,9 +273,13 @@ function recordDeploy() {
 function cleanupOrphans() {
   const expired = db.deleted.filter((t) => Date.parse(t.at) < Date.now() - KEEP_DELETED_DAYS * DAY_MS);
   expired.forEach(purgeDeleted);
+  const oldest = Date.now() - KEEP_INQUIRY_DAYS * DAY_MS;
+  const kept = db.inquiries.filter((q) => q.status !== 'done' || Date.parse(q.updatedAt) > oldest);
+  const oldInquiries = db.inquiries.length - kept.length;
+  db.inquiries = kept;
   const used = referencedFileIds();
   const limit = Date.now() - DAY_MS;
-  let changed = expired.length > 0;
+  let changed = expired.length > 0 || oldInquiries > 0;
   for (const [id, f] of Object.entries(db.files)) {
     if (!used.has(id) && Date.parse(f.createdAt) < limit && !(Date.parse(f.keepUntil) > Date.now())) {
       removeFile(id);
@@ -268,6 +290,7 @@ function cleanupOrphans() {
   try {
     saveDb();
     for (const t of expired) audit(null, '휴지통 자동 삭제', t.title, `${KEEP_DELETED_DAYS}일 경과`);
+    if (oldInquiries) audit(null, '문의 자동 삭제', '', `완료 후 ${KEEP_INQUIRY_DAYS}일 지난 ${oldInquiries}건`);
   } catch {} // 원인은 storageError 가 기록한다. 다음 주기에 다시 시도
 }
 // 올리는 도중 서버가 꺼져 남은 조각 파일 정리. 다 올라간 파일(이름이 id 그대로)은 건드리지 않는다
@@ -427,7 +450,7 @@ function attachmentIds(list, own, max) {
 
 // ---------------------------------------------------------------- 관리자 세션
 // 재배포·재시작 때마다 다시 로그인하지 않도록 파일에도 남긴다. 토큰은 해시로만 저장하므로 파일을 봐도 로그인할 수 없다.
-const sessions = new Map(); // 토큰의 해시 -> 만료시각(ms)
+const sessions = new Map(); // 토큰의 해시 -> { exp: 만료시각(ms), seen: 마지막 사용(ms), who: 작업자 이름 }
 const SESSION_PATH = path.join(DATA_DIR, 'sessions.json');
 const sessionKey = (token) => crypto.createHash('sha256').update(token).digest('hex');
 // 비밀번호가 바뀌면(화면·Secret 어느 쪽이든) 값이 달라져 저장된 로그인이 모두 무효가 된다
@@ -435,10 +458,10 @@ const passwordProof = (salt) => hashPassword(db.auth ? 'changed:' + db.auth.hash
 
 function saveSessions() {
   const now = Date.now();
-  for (const [k, exp] of sessions) if (exp < now) sessions.delete(k);
+  for (const [k, s] of sessions) if (sessionOver(s, now)) sessions.delete(k);
   const salt = crypto.randomBytes(16).toString('hex');
   try {
-    fs.writeFileSync(SESSION_PATH + '.tmp', JSON.stringify({ salt, proof: passwordProof(salt), items: [...sessions] }), { mode: 0o600 });
+    fs.writeFileSync(SESSION_PATH + '.tmp', JSON.stringify({ salt, proof: passwordProof(salt), items: [...sessions].map(([k, s]) => [k, s.exp, s.who]) }), { mode: 0o600 });
     fs.renameSync(SESSION_PATH + '.tmp', SESSION_PATH);
   } catch (err) {
     console.error('[경고] 로그인 상태를 저장하지 못했습니다. 재시작하면 다시 로그인해야 합니다:', err.code || err.message);
@@ -449,7 +472,7 @@ function loadSessions() {
   try {
     const saved = JSON.parse(fs.readFileSync(SESSION_PATH, 'utf8'));
     if (!sameHash(passwordProof(saved.salt), saved.proof)) return;
-    for (const [k, exp] of saved.items) if (exp > Date.now()) sessions.set(k, exp);
+    for (const [k, exp, who] of saved.items) if (exp > Date.now()) sessions.set(k, { exp, who: who || '', seen: Date.now() });
   } catch {} // 파일이 없거나 깨졌으면 다시 로그인하면 된다
 }
 
@@ -461,16 +484,23 @@ function getCookie(req, name) {
   return '';
 }
 
-function isAdmin(req) {
+const sessionOver = (s, now = Date.now()) => s.exp < now || (SESSION_IDLE_MS > 0 && s.seen + SESSION_IDLE_MS < now);
+
+function sessionOf(req) {
   const token = getCookie(req, COOKIE);
   const key = token && sessionKey(token);
-  const exp = key && sessions.get(key);
-  if (!exp) return false;
-  if (exp < Date.now()) {
+  const s = key && sessions.get(key);
+  if (!s) return null;
+  if (sessionOver(s)) {
     sessions.delete(key);
-    return false;
+    return null;
   }
-  return true;
+  return s;
+}
+const isAdmin = (req) => !!sessionOf(req);
+function workerName(req) {
+  const s = sessionOf(req);
+  return s ? s.who : '';
 }
 
 // 관리자 비밀번호: 기본은 ADMIN_PASSWORD 환경변수. 화면에서 바꾸면 해시를 db.auth 에 저장하고 그쪽을 쓴다.
@@ -648,22 +678,100 @@ async function receiveUpload(req, res, query) {
     removeQuietly(part);
     throw bad('빈 파일은 업로드할 수 없습니다.');
   }
-  const ext = path.extname(name).toLowerCase();
-  db.files[id] = {
-    name,
-    size,
-    mime: MIME[ext] || 'application/octet-stream',
-    sha256: hash.digest('hex'),
-    crc,
-    createdAt: nowIso(),
-  };
+  sendJson(res, 201, addFile(id, name, size, hash.digest('hex'), crc));
+}
+
+function addFile(id, name, size, sha256, crc) {
+  db.files[id] = { name, size, mime: MIME[path.extname(name).toLowerCase()] || 'application/octet-stream', sha256, crc, createdAt: nowIso() };
   try {
     saveDb();
   } catch (err) {
-    removeQuietly(dest);
+    removeQuietly(path.join(FILE_DIR, id));
     throw err;
   }
-  sendJson(res, 201, viewFile(id));
+  return viewFile(id);
+}
+
+// ---- 나누어 올리기: 큰 파일을 한 요청으로 보내면 앞단 프록시의 크기·시간 제한이나 느린 NFS 때문에 끊기기 쉽다.
+// 조각마다 디스크에 다 쓴 뒤 응답하므로 쓰지 못한 데이터가 메모리에 쌓이지 않고, 끊겨도 그 조각부터 다시 보낼 수 있다
+const PART_MAX = 16 * 1024 * 1024;
+const UPLOAD_IDLE_MS = 60 * 60 * 1000;
+const uploads = new Map(); // id -> { name, total, received, hash, crc, busy, seen, file: 끝난 뒤의 결과 }
+setInterval(() => {
+  for (const [id, u] of uploads) {
+    if (u.busy || u.seen > Date.now() - UPLOAD_IDLE_MS) continue;
+    uploads.delete(id);
+    if (!u.file) removeQuietly(path.join(FILE_DIR, id + '.up'));
+  }
+}, 10 * 60 * 1000).unref();
+
+async function startUpload(req, res) {
+  const body = await readJson(req);
+  const name = path.basename(str(body.name, '파일명', { max: 255, required: true }).replace(/[\\/\0]/g, '_'));
+  const total = body.size;
+  if (!Number.isSafeInteger(total) || total < 0) throw bad('파일 크기가 올바르지 않습니다.');
+  if (total === 0) throw bad('빈 파일은 업로드할 수 없습니다.');
+  if (total > MAX_UPLOAD) throw new HttpError(413, `파일은 ${MAX_UPLOAD / 1024 / 1024}MB 이하만 가능합니다.`);
+  const id = newId();
+  try {
+    const disk = await fs.promises.statfs(DATA_DIR);
+    if (disk.bavail * disk.bsize < total + 10 * 1024 * 1024) throw new HttpError(507, '저장 공간이 부족해 이 파일을 올릴 수 없습니다. 운영 담당자에게 문의하세요.');
+    await fs.promises.writeFile(path.join(FILE_DIR, id + '.up'), '');
+  } catch (err) {
+    throw err.status ? err : storageError(err);
+  }
+  uploads.set(id, { name, total, received: 0, hash: crypto.createHash('sha256'), crc: 0, busy: false, seen: Date.now(), file: null });
+  sendJson(res, 201, { id, received: 0 });
+}
+
+async function receivePart(req, res, id, query) {
+  const u = uploads.get(id);
+  // 서버가 다시 시작됐거나 오래 멈춰 있던 업로드. 화면이 처음부터 다시 올린다
+  if (!u) throw new HttpError(410, '업로드가 중단되었습니다. 처음부터 다시 올려 주세요.');
+  const offset = Number(query.get('offset'));
+  u.seen = Date.now();
+  const chunks = [];
+  let size = 0;
+  for await (const c of req) {
+    size += c.length;
+    if (size > PART_MAX) throw new HttpError(413, '한 번에 보낼 수 있는 크기를 넘었습니다.');
+    chunks.push(c);
+  }
+  if (u.busy) throw new HttpError(503, '앞서 보낸 내용을 저장하는 중입니다. 잠시 후 다시 시도하세요.');
+  // 저장했지만 응답이 전달되지 않아 다시 보낸 조각이면, 어디까지 받았는지만 알려준다
+  if (u.file || offset !== u.received) return sendJson(res, 200, { id, received: u.received, file: u.file });
+  if (!size || offset + size > u.total) throw bad('파일 크기가 처음 알린 것과 다릅니다. 파일을 다시 선택해 올려 주세요.');
+  u.busy = true;
+  const part = path.join(FILE_DIR, id + '.up');
+  try {
+    const buf = Buffer.concat(chunks, size);
+    const fh = await fs.promises.open(part, 'r+');
+    try {
+      for (let done = 0; done < size; ) done += (await fh.write(buf, done, size - done, offset + done)).bytesWritten;
+      await fh.datasync();
+    } finally {
+      await fh.close();
+    }
+    const last = offset + size === u.total;
+    if (last) await fs.promises.rename(part, path.join(FILE_DIR, id));
+    u.hash.update(buf);
+    u.crc = crc32(buf, u.crc);
+    u.received += size;
+    if (last) {
+      try {
+        u.file = addFile(id, u.name, u.total, u.hash.digest('hex'), u.crc);
+      } catch (err) {
+        uploads.delete(id);
+        throw err;
+      }
+    }
+  } catch (err) {
+    throw err.status ? err : storageError(err);
+  } finally {
+    u.busy = false;
+    u.seen = Date.now();
+  }
+  sendJson(res, 200, { id, received: u.received, file: u.file });
 }
 
 // Range 헤더 해석. 구간 하나만 지원하고, 그 외 형식은 무시(전체 전송)한다.
@@ -948,12 +1056,17 @@ route('GET', '/api/bootstrap', (req, res, _p, query) => {
     previewing: asUser && isAdmin(req),
     guides: db.guides.filter((g) => admin || (currentVersion(g) && !g.hidden)).map((g) => viewGuide(g, admin)),
     links: db.links,
+    envColors: db.envColors,
+    menus: db.menus,
     sheets: db.sheets.filter((s) => admin || s.public).map(viewSheet),
     notices: db.notices
       .filter((n) => admin || noticeVisible(n))
       .map(viewNotice)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
     contacts: db.contacts,
+    faqs: db.faqs,
+    idleMinutes: SESSION_IDLE_MS / 60000,
+    ...(admin && { backupDue: !(Date.parse(meta.lastBackupAt) > Date.now() - 30 * DAY_MS), linkPairs: linkPairs().map((p) => ({ title: p.title, items: p.items.map((x) => ({ env: x.env, title: x.link.title })) })), me: workerName(req), newInquiries: db.inquiries.filter((q) => q.status === 'new').length }),
     maxUploadMb: MAX_UPLOAD / 1024 / 1024,
   });
 });
@@ -984,13 +1097,15 @@ route(
   '/api/admin/login',
   async (req, res) => {
     const body = await readJson(req);
+    // 비밀번호를 함께 쓰므로 누가 작업했는지 기록에 남기기 위해 받는다
+    const who = str(body.name, '작업자 이름', { max: 30, required: true });
     await checkPassword(req, body.password || '');
     const token = crypto.randomBytes(32).toString('hex');
     // TLS 를 앞단(Ingress)에서 끝낸 경우에도 HTTPS 접속이면 쿠키를 HTTPS 로만 보내게 한다
     const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
-    sessions.set(sessionKey(token), Date.now() + SESSION_TTL_MS);
+    sessions.set(sessionKey(token), { exp: Date.now() + SESSION_TTL_MS, seen: Date.now(), who });
     saveSessions();
-    audit(req, '로그인');
+    audit(req, '로그인', '', '', who);
     res.setHeader('Set-Cookie', `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_TTL_MS / 1000}${secure}`);
     sendJson(res, 200, { ok: true });
   },
@@ -1001,15 +1116,19 @@ route(
   'POST',
   '/api/admin/logout',
   (req, res) => {
+    const who = workerName(req);
     if (sessions.delete(sessionKey(getCookie(req, COOKIE)))) {
       saveSessions();
-      audit(req, '로그아웃');
+      audit(req, '로그아웃', '', '', who);
     }
     res.setHeader('Set-Cookie', `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0`);
     sendJson(res, 200, { ok: true });
   },
   { open: true }
 );
+
+// 화면을 쓰고 있다는 신호. 로그인 유지 시간은 관리자 요청이 올 때마다 handle 에서 늘어난다
+route('POST', '/api/admin/ping', (_req, res) => sendJson(res, 200, { ok: true }));
 
 // 비밀번호 변경: 지금 쓰는 로그인만 남기고 다른 로그인은 모두 해제한다
 route('PUT', '/api/admin/password', async (req, res) => {
@@ -1031,19 +1150,21 @@ route('PUT', '/api/admin/password', async (req, res) => {
 // 표시 순서 변경: 전체 id 를 원하는 순서로 보낸다
 route('PUT', '/api/admin/order', async (req, res) => {
   const body = await readJson(req);
-  if (!['guides', 'links', 'sheets'].includes(body.kind)) throw bad('순서를 바꿀 수 없는 항목입니다.');
+  if (!['guides', 'links', 'sheets', 'faqs'].includes(body.kind)) throw bad('순서를 바꿀 수 없는 항목입니다.');
   const list = db[body.kind];
   const ids = Array.isArray(body.ids) ? body.ids : [];
   const sorted = ids.map((id) => list.find((x) => x.id === id));
   if (ids.length !== list.length || new Set(ids).size !== ids.length || sorted.includes(undefined)) throw new HttpError(409, '그 사이 목록이 바뀌었습니다. 새로고침한 뒤 다시 시도하세요.');
   db[body.kind] = sorted;
   saveDb();
-  audit(req, '순서 변경', { guides: '가이드', links: '관련 사이트', sheets: '설정값 탭' }[body.kind]);
+  audit(req, '순서 변경', { guides: '가이드', links: '관련 사이트', sheets: '설정값 탭', faqs: '자주 묻는 질문' }[body.kind]);
   sendJson(res, 200, { ok: true });
 });
 
 // --- 업로드 (본문 = 파일 원본 바이트, 파일명은 ?name=)
 route('POST', '/api/admin/uploads', (req, res, _p, query) => receiveUpload(req, res, query));
+route('POST', '/api/admin/uploads/start', (req, res) => startUpload(req, res));
+route('POST', '/api/admin/uploads/:id/part', (req, res, p, query) => receivePart(req, res, p.id, query));
 
 // --- 저장 공간: 부족해지기 전에 관리 화면에서 알 수 있게 한다
 route('GET', '/api/admin/storage', async (_req, res) => {
@@ -1179,9 +1300,17 @@ route('POST', '/api/admin/guides/:id/versions', async (req, res, p) => {
   g.currentVersionId = v.id;
   g.updatedAt = v.createdAt;
   g.history.push({ at: v.createdAt, action: 'publish', version, from: prev ? prev.version : null, author: v.author });
+  // 새 버전과 직전 버전만 남기고 그보다 오래된 버전은 휴지통으로 옮긴다
+  const old = g.versions.filter((x) => x !== v && x !== prev);
+  g.versions = g.versions.filter((x) => !old.includes(x));
+  for (const x of old) {
+    moveToTrash('version', x, `${g.title} ${x.version}`, { guideId: g.id });
+    g.history.push({ at: v.createdAt, action: 'delete', version: x.version, from: null, author: '' });
+  }
+  const removed = old.map((x) => x.version);
   saveDb();
-  audit(req, '버전 게시', g.title, [`${prev ? prev.version + ' → ' : ''}${version}`, v.author].filter(Boolean).join(', '));
-  sendJson(res, 201, { guide: viewGuide(g, true), version: viewVersion(v), previous: prev ? prev.version : null });
+  audit(req, '버전 게시', g.title, [`${prev ? prev.version + ' → ' : ''}${version}`, v.author, removed.length && `오래된 버전 휴지통으로 이동: ${removed.join(' · ')}`].filter(Boolean).join(', '));
+  sendJson(res, 201, { guide: viewGuide(g, true), version: viewVersion(v), previous: prev ? prev.version : null, removed });
 });
 
 // 버전 수정: 버전명·변경 내용·작성자·붙임 파일·본문(파일 교체, 파일 <-> 링크 전환).
@@ -1263,13 +1392,99 @@ route('POST', '/api/admin/guides/:id/rollback', async (req, res, p) => {
 });
 
 // --- 관련 사이트 링크
-function linkFields(body) {
-  return {
-    title: str(body.title, '사이트 이름', { max: 100, required: true }),
-    url: httpUrl(body.url, '주소'),
-    description: str(body.description, '설명', { max: 300 }),
-  };
+const ENV_NAMES = { prod: '운영', dev: '개발', stg: '검증', '': '구분 없음' };
+function linkSites(list) {
+  if (!Array.isArray(list) || !list.length) throw bad('주소를 하나 이상 입력하세요.');
+  const sites = list.map((x) => {
+    const env = x && x.env;
+    if (!ENVS.includes(env)) throw bad('환경 구분이 올바르지 않습니다.');
+    return { env, url: httpUrl(x.url, `${ENV_NAMES[env]} 주소`), note: str(x.note, `${ENV_NAMES[env]} 메모`, { max: 300 }) };
+  });
+  if (new Set(sites.map((x) => x.env)).size !== sites.length) throw bad('같은 환경의 주소가 두 개 있습니다.');
+  return sites.sort((a, b) => ENVS.indexOf(a.env) - ENVS.indexOf(b.env));
 }
+function linkFields(body) {
+  const title = str(body.title, '사이트 이름', { max: 100, required: true });
+  const sites = linkSites(body.sites);
+  return { title, url: sites[0].url, sites, description: str(body.description, '설명', { max: 300 }) };
+}
+
+// 「[운영] 가나 사이트」「[개발] 가나 사이트」처럼 따로 등록된 것 가운데 이름이 같은 짝을 찾는다
+const ENV_WORDS = { 운영: 'prod', prod: 'prod', prd: 'prod', 개발: 'dev', dev: 'dev', 검증: 'stg', 스테이징: 'stg', staging: 'stg', stg: 'stg' };
+function splitEnv(title) {
+  const word = Object.keys(ENV_WORDS).join('|');
+  const m = new RegExp(`^\\s*(?:[\\[(]\\s*(${word})\\s*[\\])]|(${word})(?=[\\s_-]))[\\s_-]*(.+)$`, 'i').exec(title);
+  if (m) return { env: ENV_WORDS[(m[1] || m[2]).toLowerCase()], name: m[3].trim() };
+  const n = new RegExp(`^(.+?)[\\s_-]*(?:[\\[(]\\s*(${word})\\s*[\\])]|(?<=[\\s_-])(${word}))\\s*$`, 'i').exec(title);
+  return n ? { env: ENV_WORDS[(n[2] || n[3]).toLowerCase()], name: n[1].trim() } : null;
+}
+function linkPairs() {
+  const groups = new Map();
+  for (const link of db.links) {
+    const s = link.sites.length === 1 && link.sites[0].env === '' && splitEnv(link.title);
+    if (!s) continue;
+    const key = s.name.normalize('NFC').toLowerCase().replace(/\s+/g, ' ');
+    if (!groups.has(key)) groups.set(key, { title: s.name, items: [] });
+    groups.get(key).items.push({ env: s.env, link });
+  }
+  return [...groups.values()].filter((g) => g.items.length > 1 && new Set(g.items.map((x) => x.env)).size === g.items.length);
+}
+
+route('POST', '/api/admin/links/pair', async (req, res) => {
+  await readJson(req);
+  const pairs = linkPairs();
+  if (!pairs.length) throw new HttpError(409, '묶을 사이트가 없습니다. 새로고침한 뒤 확인하세요.');
+  for (const { title, items } of pairs) {
+    const [first, ...rest] = items.map((x) => x.link);
+    // 원래 항목은 휴지통에 남겨 되돌릴 수 있게 한다
+    for (const link of items.map((x) => x.link)) moveToTrash('link', structuredClone(link), link.title);
+    const sites = linkSites(items.map(({ env, link }) => ({ env, url: link.sites[0].url, note: link.description === link.title ? '' : link.description || link.sites[0].note })));
+    Object.assign(first, { title, description: '', sites, url: sites[0].url, rev: first.rev + 1, id: newId() });
+    db.links = db.links.filter((x) => !rest.includes(x));
+  }
+  saveDb();
+  audit(req, '사이트 묶기', pairs.map((p) => p.title).join(', ').slice(0, 300), `${pairs.length}개 서비스`);
+  sendJson(res, 200, { count: pairs.length });
+});
+
+// --- 메뉴 이름
+function menuItems(raw) {
+  const items = {};
+  for (const key of MENU_KEYS) {
+    const x = (raw && Object.hasOwn(raw, key) && raw[key]) || {};
+    const name = str(x.name, '메뉴 이름', { max: 20 });
+    const desc = str(x.desc, '메뉴 설명', { max: 100 });
+    if (name || desc) items[key] = { name, desc };
+  }
+  const names = Object.values(items).map((x) => x.name.toLowerCase()).filter(Boolean);
+  if (new Set(names).size !== names.length) throw bad('메뉴 이름이 겹칩니다.');
+  return items;
+}
+route('PUT', '/api/admin/menus', async (req, res) => {
+  const body = await readJson(req);
+  const items = menuItems(body.items);
+  db.menus = { rev: nextRev(body, db.menus), items };
+  saveDb();
+  audit(req, '메뉴 이름 변경', '', Object.values(items).map((x) => x.name).filter(Boolean).join(', '));
+  sendJson(res, 200, db.menus);
+});
+
+function envColorFields(body) {
+  const out = {};
+  for (const env of ENVS.filter(Boolean)) {
+    if (!ENV_COLORS.includes(body[env])) throw bad(`${ENV_NAMES[env]} 색상을 선택하세요.`);
+    out[env] = body[env];
+  }
+  return out;
+}
+route('PUT', '/api/admin/env-colors', async (req, res) => {
+  const body = await readJson(req);
+  const colors = envColorFields(body);
+  db.envColors = { rev: nextRev(body, db.envColors), ...colors };
+  saveDb();
+  audit(req, '환경 색상 변경');
+  sendJson(res, 200, db.envColors);
+});
 
 route('POST', '/api/admin/links', async (req, res) => {
   const link = { id: newId(), rev: 1, ...linkFields(await readJson(req)) };
@@ -1440,6 +1655,161 @@ route('DELETE', '/api/admin/notices/:id', (req, res, p) => {
   sendJson(res, 200, { ok: true });
 });
 
+// --- 문의·개선 의견: 로그인 없이 접수하고, 접수번호를 아는 사람만 처리 상황과 답변을 본다.
+// 이름·연락처·IP 는 저장하지 않는다. 더 물어볼 것이 있으면 같은 문의 안에서 주고받는다.
+const INQUIRY_KINDS = ['question', 'improve', 'bug'];
+const INQUIRY_STATUS = { new: '접수', progress: '확인 중', done: '완료' };
+const MAX_INQUIRIES = 2000;
+const MAX_MESSAGES = 50;
+const CODE_CHARS = '23456789ABCDEFGHJKMNPQRSTUVWXYZ'; // 헷갈리는 0·O·1·I·L 은 뺀다
+const newCode = () => Array.from({ length: 12 }, () => CODE_CHARS[crypto.randomInt(CODE_CHARS.length)]).join('').replace(/(.{4})(?=.)/g, '$1-');
+const cleanCode = (v) => String(v || '').toUpperCase().replace(/[^0-9A-Z]/g, '').replace(/(.{4})(?=.)/g, '$1-');
+
+// 고객정보가 남지 않도록 주민등록번호·외국인등록번호와 카드번호로 보이는 숫자는 저장하기 전에 막는다
+function noPersonalData(...texts) {
+  const text = texts.join('\n').normalize('NFKC');
+  if (/(?<!\d)\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\s?-?\s?[1-8]\d{6}(?!\d)/.test(text)) throw bad('주민등록번호(외국인등록번호)로 보이는 숫자가 있습니다. 지우거나 ***로 가린 뒤 다시 보내세요.');
+  const luhn = (s) => [...s].reverse().reduce((sum, c, i) => sum + (i % 2 ? (c * 2 > 9 ? c * 2 - 9 : c * 2) : Number(c)), 0) % 10 === 0;
+  for (const [m] of text.matchAll(/(?<!\d)\d{4}([- ]?)\d{4}\1\d{4}\1\d{4}(?!\d)/g)) if (luhn(m.replace(/\D/g, ''))) throw bad('카드번호로 보이는 숫자가 있습니다. 지우거나 ***로 가린 뒤 다시 보내세요.');
+}
+
+// 로그인 없이 쓰는 기능이라 같은 접속지에서 짧은 시간에 너무 많이 보내지 못하게 한다
+const SEND_LIMIT = 60; // 프록시 뒤에서는 여러 사람이 같은 접속지로 보일 수 있어 넉넉히 둔다
+const SEND_WINDOW_MS = 10 * 60 * 1000;
+const sends = new Map(); // 접속지 -> { count, until }
+function limitSends(req) {
+  const now = Date.now();
+  for (const [k, s] of sends) if (s.until < now) sends.delete(k);
+  const from = clientIp(req);
+  const s = sends.get(from) || { count: 0, until: now + SEND_WINDOW_MS };
+  if (s.count >= SEND_LIMIT) throw new HttpError(429, '짧은 시간에 너무 많이 보냈습니다. 10분쯤 뒤에 다시 시도하세요.');
+  s.count++;
+  sends.set(from, s);
+}
+
+const viewInquiry = ({ id, rev, memo, ...q }) => q; // 관리자 메모는 보내지 않는다
+const viewInquiryAdmin = ({ code, ...q }) => q;
+const findByCode = (code) => {
+  const q = db.inquiries.find((x) => x.code === cleanCode(code));
+  if (!q) throw notFound('접수번호에 맞는 문의가 없습니다. 번호를 다시 확인하세요.');
+  return q;
+};
+
+route('POST', '/api/inquiries', async (req, res) => {
+  const body = await readJson(req, 64 * 1024);
+  if (!INQUIRY_KINDS.includes(body.kind)) throw bad('문의 종류를 선택하세요.');
+  const title = str(body.title, '제목', { max: 100, required: true });
+  const text = str(body.body, '내용', { max: 3000, required: true });
+  noPersonalData(title, text);
+  const g = body.guideId ? db.guides.find((x) => x.id === body.guideId && currentVersion(x) && (!x.hidden || isAdmin(req))) : null;
+  if (body.guideId && !g) throw bad('선택한 가이드를 찾을 수 없습니다. 새로고침한 뒤 다시 시도하세요.');
+  if (db.inquiries.length >= MAX_INQUIRIES) throw new HttpError(503, '접수함이 가득 차 지금은 받을 수 없습니다. 화면 아래 담당자에게 연락하세요.');
+  limitSends(req);
+  const at = nowIso();
+  const q = { id: newId(), no: ++db.inquirySeq, code: newCode(), kind: body.kind, title, guideId: g ? g.id : null, guideTitle: g ? g.title : '', status: 'new', memo: '', rev: 1, createdAt: at, updatedAt: at, messages: [{ from: 'user', text, at }] };
+  db.inquiries.push(q);
+  saveDb();
+  sendJson(res, 201, viewInquiry(q));
+});
+
+// 접수번호는 접속 로그에 남지 않도록 주소가 아니라 본문으로 받는다
+route('POST', '/api/inquiries/lookup', async (req, res) => {
+  const body = await readJson(req, 64 * 1024);
+  const codes = new Set((Array.isArray(body.codes) ? body.codes : []).slice(0, 50).map(cleanCode));
+  sendJson(res, 200, { items: db.inquiries.filter((q) => codes.has(q.code)).map(viewInquiry).reverse() });
+});
+
+route('POST', '/api/inquiries/reply', async (req, res) => {
+  const body = await readJson(req, 64 * 1024);
+  const text = str(body.text, '내용', { max: 3000, required: true });
+  noPersonalData(text);
+  const q = findByCode(body.code);
+  if (q.messages.length >= MAX_MESSAGES) throw bad('이 문의에는 더 이어 쓸 수 없습니다. 새 문의를 남겨 주세요.');
+  limitSends(req);
+  const at = nowIso();
+  q.messages.push({ from: 'user', text, at });
+  Object.assign(q, { status: 'new', updatedAt: at, rev: q.rev + 1 }); // 완료된 문의도 다시 확인 대상이 된다
+  saveDb();
+  sendJson(res, 200, viewInquiry(q));
+});
+
+route('GET', '/api/admin/inquiries', (_req, res) => sendJson(res, 200, { keepDays: KEEP_INQUIRY_DAYS, items: db.inquiries.map(viewInquiryAdmin).reverse() }));
+
+const findInquiry = (id) => {
+  const q = db.inquiries.find((x) => x.id === id);
+  if (!q) throw notFound('문의를 찾을 수 없습니다. 새로고침한 뒤 확인하세요.');
+  return q;
+};
+
+route('PUT', '/api/admin/inquiries/:id', async (req, res, p) => {
+  const body = await readJson(req, 64 * 1024);
+  if (!Object.hasOwn(INQUIRY_STATUS, body.status)) throw bad('처리 상태가 올바르지 않습니다.');
+  const reply = str(body.reply, '답변', { max: 3000 });
+  const memo = str(body.memo, '관리자 메모', { max: 1000 });
+  noPersonalData(reply, memo);
+  const q = findInquiry(p.id);
+  if (body.rev !== q.rev) throw new HttpError(409, '그 사이 문의에 새 내용이 추가되었거나 다른 관리자가 처리했습니다. 작성한 답변을 복사해 둔 뒤 창을 닫고 새로고침(F5)해서 다시 확인하세요.');
+  const at = nowIso();
+  if (reply) q.messages.push({ from: 'admin', text: reply, at });
+  if (reply || body.status !== q.status) q.updatedAt = at; // 메모만 고친 것은 문의한 사람에게 새 소식으로 알리지 않는다
+  Object.assign(q, { status: body.status, memo, rev: q.rev + 1 });
+  saveDb();
+  // 작업 기록은 문의를 지운 뒤에도 남으므로 번호만 적는다
+  audit(req, reply ? '문의 답변' : '문의 처리', '문의 #' + q.no, INQUIRY_STATUS[q.status]);
+  sendJson(res, 200, viewInquiryAdmin(q));
+});
+
+route('DELETE', '/api/admin/inquiries/:id', (req, res, p) => {
+  const q = findInquiry(p.id);
+  db.inquiries = db.inquiries.filter((x) => x !== q);
+  moveToTrash('inquiry', q, '문의 #' + q.no);
+  saveDb();
+  audit(req, '문의 삭제', '문의 #' + q.no, '휴지통으로 이동');
+  sendJson(res, 200, { ok: true });
+});
+
+// --- 자주 묻는 질문
+const MAX_FAQS = 200;
+function faqFields(body) {
+  const f = { question: str(body.question, '질문', { max: 200, required: true }), answer: str(body.answer, '답변', { max: 5000, required: true }) };
+  noPersonalData(f.question, f.answer);
+  return f;
+}
+const findFaq = (id) => {
+  const f = db.faqs.find((x) => x.id === id);
+  if (!f) throw notFound('질문을 찾을 수 없습니다. 새로고침한 뒤 확인하세요.');
+  return f;
+};
+
+route('POST', '/api/admin/faqs', async (req, res) => {
+  const fields = faqFields(await readJson(req));
+  if (db.faqs.length >= MAX_FAQS) throw bad('자주 묻는 질문은 ' + MAX_FAQS + '개까지 등록할 수 있습니다.');
+  const f = { id: newId(), rev: 1, ...fields };
+  db.faqs.push(f);
+  saveDb();
+  audit(req, '자주 묻는 질문 추가', f.question);
+  sendJson(res, 201, f);
+});
+
+route('PUT', '/api/admin/faqs/:id', async (req, res, p) => {
+  const body = await readJson(req);
+  const f = findFaq(p.id);
+  const fields = faqFields(body);
+  Object.assign(f, fields, { rev: nextRev(body, f) });
+  saveDb();
+  audit(req, '자주 묻는 질문 수정', f.question);
+  sendJson(res, 200, f);
+});
+
+route('DELETE', '/api/admin/faqs/:id', (req, res, p) => {
+  const f = findFaq(p.id);
+  db.faqs = db.faqs.filter((x) => x !== f);
+  moveToTrash('faq', f, f.question);
+  saveDb();
+  audit(req, '자주 묻는 질문 삭제', f.question, '휴지통으로 이동');
+  sendJson(res, 200, { ok: true });
+});
+
 // --- 휴지통
 const findDeleted = (id) => {
   const t = db.deleted.find((x) => x.id === id);
@@ -1474,7 +1844,8 @@ route('POST', '/api/admin/trash/:id/restore', (req, res, p) => {
     for (let i = 1; db.sheets.some((s) => s.title.toLowerCase() === item.title.toLowerCase()); i++) item.title = `${base.slice(0, 40)} (복원${i > 1 ? i : ''})`;
     db.sheets.push(item);
   } else {
-    db[{ guide: 'guides', notice: 'notices', link: 'links' }[t.kind]].push(item);
+    db[{ guide: 'guides', notice: 'notices', link: 'links', faq: 'faqs', inquiry: 'inquiries' }[t.kind]].push(item);
+    if (t.kind === 'inquiry') db.inquiries.sort((a, b) => a.no - b.no);
   }
   db.deleted = db.deleted.filter((x) => x !== t);
   saveDb();
@@ -1665,7 +2036,8 @@ function checkedDb(raw) {
       need(isId(l.id));
       text(l.title);
       optional(l.description);
-      l.url = httpUrl(l.url, '사이트 주소');
+      l.sites = linkSites(l.sites === undefined ? [{ env: '', url: l.url }] : l.sites);
+      l.url = l.sites[0].url;
       return l;
     },
     sheet: (s) => {
@@ -1689,6 +2061,30 @@ function checkedDb(raw) {
       date(s.updatedAt);
       return s;
     },
+    faq: (f) => {
+      object(f);
+      need(isId(f.id));
+      text(f.question, f.answer);
+      return { id: f.id, rev: newer(f), question: f.question, answer: f.answer };
+    },
+    inquiry: (q) => {
+      object(q);
+      need(isId(q.id) && Number.isSafeInteger(q.no) && q.no > 0 && INQUIRY_KINDS.includes(q.kind) && Object.hasOwn(INQUIRY_STATUS, q.status));
+      text(q.code, q.title);
+      need(cleanCode(q.code) === q.code && q.code.length === 14);
+      optional(q.guideId, q.guideTitle, q.memo);
+      date(q.createdAt);
+      date(q.updatedAt);
+      need(list(q.messages).length > 0);
+      const messages = q.messages.map((x) => {
+        object(x);
+        need(x.from === 'user' || x.from === 'admin');
+        text(x.text);
+        date(x.at);
+        return { from: x.from, text: x.text, at: x.at };
+      });
+      return { id: q.id, no: q.no, code: q.code, kind: q.kind, title: q.title, guideId: q.guideId || null, guideTitle: q.guideTitle || '', status: q.status, memo: q.memo || '', rev: newer(q), createdAt: q.createdAt, updatedAt: q.updatedAt, messages };
+    },
   };
   const out = {
     guides: raw.guides.map(kinds.guide),
@@ -1704,6 +2100,16 @@ function checkedDb(raw) {
     }),
   };
   out.sheets = list(raw.sheets).map(kinds.sheet);
+  out.inquiries = list(raw.inquiries).map(kinds.inquiry);
+  if (raw.menus !== undefined) {
+    object(raw.menus);
+    out.menus = { rev: newer(raw.menus), items: menuItems(raw.menus.items) };
+  }
+  if (raw.envColors !== undefined) {
+    object(raw.envColors);
+    out.envColors = { rev: newer(raw.envColors), ...envColorFields(raw.envColors) };
+  }
+  if (raw.faqs !== undefined) out.faqs = list(raw.faqs).map(kinds.faq);
   if (raw.contacts !== undefined) {
     object(raw.contacts);
     out.contacts = { rev: newer(raw.contacts), items: contactItems(list(raw.contacts.items)) };
@@ -1720,6 +2126,14 @@ function replaceDb(next) {
   }
   if (db.auth) next.auth = db.auth;
   if (!next.contacts) next.contacts = db.contacts; // 담당자 기능이 없던 때의 백업이면 지금 것을 유지한다
+  if (!next.menus) next.menus = db.menus;
+  if (!next.envColors) next.envColors = db.envColors;
+  if (!next.faqs) next.faqs = db.faqs;
+  // 문의는 사용자가 보낸 것이라 백업 뒤에 들어온 접수·답변이 사라지지 않게 지금 것을 우선해 합친다
+  const alive = new Set(db.inquiries.map((q) => q.id));
+  next.inquiries = [...db.inquiries, ...next.inquiries.filter((q) => !alive.has(q.id))].sort((a, b) => a.no - b.no);
+  next.deleted = next.deleted.filter((t) => t.kind !== 'inquiry' || !alive.has(t.item.id));
+  next.inquirySeq = Math.max(db.inquirySeq, ...next.inquiries.map((q) => q.no), ...next.deleted.filter((t) => t.kind === 'inquiry').map((t) => t.item.no));
   for (const [id, f] of Object.entries(db.files)) if (!Object.hasOwn(next.files, id)) next.files[id] = { ...f, keepUntil: keepUntil() };
   db = next;
   saveDb();
@@ -1757,7 +2171,7 @@ route('POST', '/api/admin/backups/:name/restore', (req, res, p) =>
 );
 
 // 전체 백업 파일은 Ingress 의 업로드 제한보다 클 수 있어 나누어 받는다: 첫 조각에 id 를 주고 이어 붙인다
-const RESTORE_CHUNK_MAX = 64 * 1024 * 1024;
+const RESTORE_CHUNK_MAX = PART_MAX;
 const restorePath = (id) => {
   if (!isId(id)) throw notFound('올린 백업 파일을 찾을 수 없습니다. 다시 올려 주세요.');
   return path.join(DATA_DIR, `restore-${id}.tmp`);
@@ -1777,22 +2191,31 @@ route('POST', '/api/admin/restore/upload', async (req, res, _p, query) => {
   const offset = Number(query.get('offset') || 0);
   const id = offset ? query.get('id') : newId();
   const dest = restorePath(id);
-  if (offset) {
-    const st = await fs.promises.stat(dest).catch(() => null);
-    if (!st || st.size !== offset) throw new HttpError(409, '백업 파일을 이어 받지 못했습니다. 처음부터 다시 올려 주세요.');
-  }
+  const chunks = [];
   let size = 0;
-  const limit = new Transform({
-    transform(chunk, _enc, cb) {
-      size += chunk.length;
-      cb(size > RESTORE_CHUNK_MAX ? new HttpError(413, '한 번에 보낼 수 있는 크기를 넘었습니다.') : null, chunk);
-    },
-  });
+  for await (const c of req) {
+    size += c.length;
+    if (size > RESTORE_CHUNK_MAX) throw new HttpError(413, '한 번에 보낼 수 있는 크기를 넘었습니다.');
+    chunks.push(c);
+  }
+  // 응답이 전달되지 않아 같은 조각을 다시 보내도 결과가 같도록, 이어 붙이지 않고 정해진 위치에 쓴다
   try {
-    await pipeline(req, limit, fs.createWriteStream(dest, { flags: offset ? 'a' : 'wx', mode: 0o600 }));
+    const fh = await fs.promises.open(dest, offset ? 'r+' : 'wx', 0o600).catch((err) => {
+      if (err.code === 'ENOENT') return null;
+      throw err;
+    });
+    if (!fh) throw new HttpError(410, '백업 파일을 이어 받지 못했습니다. 처음부터 다시 올려 주세요.');
+    try {
+      if ((await fh.stat()).size < offset) throw new HttpError(410, '백업 파일을 이어 받지 못했습니다. 처음부터 다시 올려 주세요.');
+      const buf = Buffer.concat(chunks, size);
+      for (let done = 0; done < size; ) done += (await fh.write(buf, done, size - done, offset + done)).bytesWritten;
+      await fh.truncate(offset + size);
+      await fh.datasync();
+    } finally {
+      await fh.close();
+    }
   } catch (err) {
-    removeQuietly(dest);
-    throw err.syscall && err.code !== 'ECONNRESET' ? storageError(err) : err;
+    throw err.status ? err : storageError(err);
   }
   sendJson(res, 200, { id, received: offset + size });
 });
@@ -1851,6 +2274,8 @@ route('GET', '/api/admin/restore/:id', async (_req, res, p) => {
     notices: data.notices.length,
     links: data.links.length,
     sheets: data.sheets.length,
+    faqs: (data.faqs || []).length,
+    inquiries: data.inquiries.length,
     files: [...entries.keys()].filter((n) => n.startsWith('files/')).length,
   });
 });
@@ -1917,7 +2342,11 @@ async function handle(req, res) {
     if (r.method !== method) continue;
     const m = r.re.exec(url.pathname);
     if (!m) continue;
-    if (r.admin && !isAdmin(req)) throw new HttpError(401, '관리자 로그인이 필요합니다.');
+    if (r.admin) {
+      const s = sessionOf(req);
+      if (!s) throw new HttpError(401, '관리자 로그인이 필요합니다.');
+      s.seen = Date.now();
+    }
     const params = {};
     r.keys.forEach((k, i) => (params[k] = decodePath(m[i + 1])));
     return r.handler(req, res, params, url.searchParams);
@@ -1928,7 +2357,15 @@ async function handle(req, res) {
 }
 
 const server = http.createServer((req, res) => {
-  handle(req, res).catch((err) => {
+  handle(req, res).catch(async (err) => {
+    // 본문을 다 받기 전에 답하고 연결을 닫으면 브라우저는 이유 대신 연결 끊김만 보게 된다. 크지 않은 요청은 끝까지 받고 답한다
+    if (!req.complete && !req.destroyed && Number(req.headers['content-length']) <= PART_MAX) {
+      await new Promise((done) => {
+        req.on('end', done).on('close', done).on('error', done);
+        setTimeout(done, 60000).unref();
+        req.resume();
+      });
+    }
     const status = err.status || 500;
     if (status === 500) console.error(err);
     if (res.headersSent) return res.destroy();
@@ -1946,7 +2383,7 @@ server.requestTimeout = 30 * 60 * 1000;
 initPassword();
 loadSessions();
 server.listen(PORT, () => {
-  console.log(`Agentic OCR Enterprise 가이드 센터 실행 중: http://0.0.0.0:${PORT}  (데이터: ${DATA_DIR})`);
+  console.log(`Agentic OCR 가이드 센터 실행 중: http://0.0.0.0:${PORT}  (데이터: ${DATA_DIR})`);
 });
 
 for (const sig of ['SIGTERM', 'SIGINT']) {

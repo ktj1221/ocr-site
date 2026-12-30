@@ -2,4 +2,3 @@ data/
 dist/
 node_modules/
 .bkit/
-deploy/generated/
